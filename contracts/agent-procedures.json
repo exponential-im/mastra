@@ -286,7 +286,10 @@
             ]
           },
           "projectId": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "workspaceId": {
             "type": [
@@ -534,6 +537,17 @@
           "workspaceId": {
             "type": "string"
           },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "statement": {
             "type": "string",
             "minLength": 1,
@@ -763,6 +777,13 @@
             "type": "integer",
             "minimum": 1
           },
+          "tagIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50
+          },
           "limit": {
             "type": "integer",
             "minimum": 1,
@@ -821,6 +842,17 @@
           },
           "decisionId": {
             "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "statement": {
             "type": "string",
@@ -4123,6 +4155,11 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "query": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
               }
             }
           }
