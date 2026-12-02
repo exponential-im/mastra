@@ -32,6 +32,8 @@
  * in a request are ignored, so the two sides can roll out independently.
  */
 
+import { withStepIntent } from './step-intent.js';
+
 export const TOOLSET_IDS = [
   'planning',
   'tickets',
@@ -76,6 +78,9 @@ export const TOOL_GROUPS: Record<string, ToolGroupId> = {
   getAllGoalsTool: 'core',
   getTodayCalendarEventsTool: 'core',
   getUpcomingCalendarEventsTool: 'core',
+  // The person's time zone: every agent's date line asks for it before a
+  // clock time, on every surface (ticket 972). Changing it rides with calendar.
+  getMyTimeZoneTool: 'core',
   // agent guidance: the startup line tells every agent to load the method
   // and scoped context before substantive work, so it must be on the map whatever the turn
   getMethodTool: 'core',
@@ -124,6 +129,7 @@ export const TOOL_GROUPS: Record<string, ToolGroupId> = {
   findAvailableTimeSlotsTool: 'calendar',
   createCalendarEventTool: 'calendar',
   checkCalendarConnectionTool: 'calendar',
+  setMyTimeZoneTool: 'calendar',
 
   searchCrmContactsTool: 'crm',
   getCrmContactTool: 'crm',
@@ -340,5 +346,10 @@ export function agentTools<T>(
   allTools: Record<string, T>,
   profile: ToolProfile,
 ): Record<string, T> | ((args: { requestContext?: RequestContextLike }) => Record<string, T>) {
-  return profile === 'anthropic' ? allTools : createToolsResolver(allTools, profile);
+  // Every function tool gets the optional `intent` step label (ticket
+  // cozy.olive). This runs at agent definition, so the cache middleware in
+  // anthropic-prompt-cache.ts sees the wrapped tools when it marks them
+  // `deferLoading` per request.
+  const tools = withStepIntent(allTools);
+  return profile === 'anthropic' ? tools : createToolsResolver(tools, profile);
 }
