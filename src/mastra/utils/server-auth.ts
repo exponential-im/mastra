@@ -104,6 +104,8 @@ interface AuthLogger {
  */
 export function createServerAuthMiddleware(options: { logger?: AuthLogger; env?: Env } = {}) {
   const { logger } = options;
+  // Logged once, not per request: retries would flood the log while it is down.
+  let loggedNotConfigured = false;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return async (c: any, next: () => Promise<void>) => {
@@ -137,7 +139,10 @@ export function createServerAuthMiddleware(options: { logger?: AuthLogger; env?:
       if (token) requestContext?.set('authToken', token);
     } else {
       if (check.reason === 'not_configured') {
-        logger?.error('AUTH_SECRET is not set: refusing every request');
+        if (!loggedNotConfigured) {
+          loggedNotConfigured = true;
+          logger?.error('AUTH_SECRET is not set: refusing every request');
+        }
         return c.json({ error: 'Server authentication is not configured' }, 503);
       }
       return c.json({ error: 'Unauthorized' }, 401);

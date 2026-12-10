@@ -29,7 +29,10 @@ function mint(
  * body's `requestContext` (as Mastra does), then ours, then routes that
  * report what the handler would see.
  */
-function buildApp(env: Record<string, string | undefined>) {
+function buildApp(
+  env: Record<string, string | undefined>,
+  logger?: { warn: (message: string) => void; error: (message: string) => void },
+) {
   const app = new Hono();
   app.use('*', async (c, next) => {
     const requestContext = new RequestContext();
@@ -43,7 +46,7 @@ function buildApp(env: Record<string, string | undefined>) {
     (c as any).set('requestContext', requestContext);
     await next();
   });
-  app.use('*', createServerAuthMiddleware({ env }));
+  app.use('*', createServerAuthMiddleware({ env, logger }));
   const report = (c: any) => {
     const ctx = c.get('requestContext') as RequestContext;
     return c.json({
@@ -159,6 +162,18 @@ describe('server auth middleware', () => {
   it('refuses everything when AUTH_SECRET is missing outside local dev', async () => {
     const app = buildApp({ RAILWAY_ENVIRONMENT_NAME: 'production' });
     expect((await post(app, '/api/agents/zoeAgent/generate', {}, mint())).status).toBe(503);
+  });
+
+  it('logs the missing AUTH_SECRET once, not on every request', async () => {
+    const errors: string[] = [];
+    const app = buildApp(
+      { RAILWAY_ENVIRONMENT_NAME: 'production' },
+      { warn: () => {}, error: (message) => errors.push(message) },
+    );
+    for (let i = 0; i < 3; i++) {
+      expect((await post(app, '/api/agents/zoeAgent/generate', {}, mint())).status).toBe(503);
+    }
+    expect(errors).toHaveLength(1);
   });
 
   it('never uses the test token on a deployed server', async () => {
