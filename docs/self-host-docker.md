@@ -26,9 +26,9 @@ docker run --rm -p 4111:4111 \
   same command and lockfile CI uses. `bun.lockb` is not used.
 - **Base:** `node:22-bookworm` to build and `node:22-bookworm-slim` to run
   (`engines` asks for Node >= 22.13). It runs as the `node` user with
-  `NODE_ENV=production`, which turns off the dev-only `EXPONENTIAL_TEST_JWT`
-  fallback in `src/mastra/index.ts`. That is the one deliberate difference
-  from Railway, which sets no `NODE_ENV`.
+  `NODE_ENV=production`. That is the one deliberate difference from Railway,
+  which sets no `NODE_ENV`. The dev-only `EXPONENTIAL_TEST_JWT` fallback is
+  on only under `mastra dev`, never in a built server.
 - **Why `docker/`:** Railway switches a service to Dockerfile builds when it
   finds a `Dockerfile` at the repo root, and applies a root `.dockerignore` to
   its builds. Keeping both files under `docker/` leaves the production deploy

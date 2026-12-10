@@ -205,6 +205,8 @@ Mastra runs on port 4111 by default (or `PORT` env var), bound to `0.0.0.0` for 
 
 ### Key Patterns
 
+**Server Authentication:** Every HTTP request needs a bearer JWT that verifies against `AUTH_SECRET` (audience `mastra-agents`); the user id comes from that token only. The public routes (`/health`, `GET /api/agents`, and the two routes that check their own secret) are listed in [src/mastra/utils/server-auth.ts](src/mastra/utils/server-auth.ts). Under `mastra dev` a request with no token still goes through, and `EXPONENTIAL_TEST_JWT` is used when set.
+
 **Tool Authentication:** Project management tools extract `authToken` from `runtimeContext` for API calls to the TODO app.
 
 **Agent Instructions:** Agents use detailed system prompts with structured response formats (e.g., Pierre's mandatory market analysis format).
