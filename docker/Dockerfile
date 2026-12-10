@@ -37,11 +37,10 @@ RUN npm run build
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
 
-# NODE_ENV=production turns off the dev-only fallbacks in src/mastra/index.ts
-# (EXPONENTIAL_TEST_JWT and the injected test workspace/project ids). This is a
-# deliberate difference from Railway, which sets no NODE_ENV: a self-hosted
-# instance should never accept the test JWT. It also tags Sentry events
-# "production".
+# NODE_ENV=production tags Sentry events "production". The dev-only fallbacks
+# (EXPONENTIAL_TEST_JWT and the injected test workspace/project ids) are on
+# only under `mastra dev`, never in a built server: see
+# src/mastra/utils/server-auth.ts.
 ENV NODE_ENV=production \
     PORT=4111
 

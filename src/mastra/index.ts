@@ -1,5 +1,4 @@
 import { Mastra } from '@mastra/core/mastra';
-import { MASTRA_RESOURCE_ID_KEY } from '@mastra/core/request-context';
 import { Observability, MastraStorageExporter, SensitiveDataFilter } from '@mastra/observability';
 import { bulkyPayloadTruncator } from './utils/tracing.js';
 import { weatherAgent, ashAgent, pierreAgent, projectManagerAgent, zoeAgent, zoeAgentHaiku, expoAgent, assistantAgent, assistantAgentHaiku, assistantRunAgent, platformAgent, one2bAgent, enrichmentAgent, actionItemsAgent, meetingContextAgent, documentTrackerAgent, localWikiAgent } from './agents';
@@ -18,7 +17,7 @@ import { computeBrainVersions, agentIdFromPath, BRAIN_VERSION_HEADER } from './u
 import { startScheduler, stopScheduler, triggerCheck, deliverWhatsAppBriefings, startChannelSummarizer, stopChannelSummarizer } from './proactive/index.js';
 import { startSpanRetention, stopSpanRetention } from './utils/span-retention.js';
 import { toolCanaryRoute } from './canary/tool-canary-route.js';
-import jwt from 'jsonwebtoken';
+import { createServerAuthMiddleware } from './utils/server-auth.js';
 import { createHmac, timingSafeEqual } from 'crypto';
 
 // Initialize Sentry first (before anything else)
@@ -29,9 +28,8 @@ const logger = createLogger({
   level: 'info',
 });
 
-const isDev = process.env.NODE_ENV !== 'production';
 // Railway injects this on deployed services; it is absent in local dev.
-// NODE_ENV is NOT set on Railway, so isDev cannot distinguish prod there.
+// NODE_ENV is NOT set on Railway, so it cannot distinguish prod there.
 const isRailway = !!process.env.RAILWAY_ENVIRONMENT_NAME;
 
 // One2b agents are gated behind MASTRA_ONE2B_AGENTS_ENABLED so the merge
@@ -174,60 +172,10 @@ export const mastra = new Mastra({
       toolCanaryRoute,
     ],
     middleware: [
+      // Rejects every request without a verified user token, apart from the
+      // few public routes listed in utils/server-auth.ts. Must stay first.
+      createServerAuthMiddleware({ logger }),
       async (c: any, next: any) => {
-          const requestContext = c.get('requestContext');
-
-          // Use auth header if present; in dev only, fall back to test JWT
-          const authHeader = c.req.header('Authorization');
-          const token = authHeader?.replace('Bearer ', '')
-            || (isDev ? process.env.EXPONENTIAL_TEST_JWT : undefined);
-
-          if (token) {
-            requestContext.set('authToken', token);
-
-            // Verify JWT and extract userId. When AUTH_SECRET is available,
-            // we cryptographically verify the token instead of blindly trusting it.
-            // This prevents forged JWTs from accessing another user's memory scope.
-            const authSecret = process.env.AUTH_SECRET;
-            try {
-              if (authSecret) {
-                const payload = jwt.verify(token, authSecret, {
-                  audience: process.env.JWT_AUDIENCE ?? 'mastra-agents',
-                  issuer: process.env.JWT_ISSUER ?? 'todo-app',
-                }) as { userId?: string; sub?: string };
-                const userId = payload.userId || payload.sub;
-                if (userId) {
-                  requestContext.set('userId', userId);
-                  requestContext.set(MASTRA_RESOURCE_ID_KEY, userId);
-                }
-              } else {
-                // No AUTH_SECRET — decode without verification (dev/legacy fallback)
-                logger.warn(
-                  'JWT decoded WITHOUT VERIFICATION (AUTH_SECRET not set)',
-                  { env: process.env.NODE_ENV, hasToken: true }
-                );
-                const payload = JSON.parse(atob(token.split('.')[1]));
-                const fallbackUserId = payload.userId || payload.sub;
-                if (fallbackUserId) {
-                  requestContext.set('userId', fallbackUserId);
-                  requestContext.set(MASTRA_RESOURCE_ID_KEY, fallbackUserId);
-                }
-              }
-            } catch {
-              // Token verification/decode failed — authToken still set for tool-level auth
-            }
-          }
-
-          // In dev, inject page context that Exponential normally sends
-          if (isDev) {
-            if (process.env.EXPONENTIAL_TEST_WORKSPACE_ID && !requestContext.get('workspaceId')) {
-              requestContext.set('workspaceId', process.env.EXPONENTIAL_TEST_WORKSPACE_ID);
-            }
-            if (process.env.EXPONENTIAL_TEST_PROJECT_ID && !requestContext.get('projectId')) {
-              requestContext.set('projectId', process.env.EXPONENTIAL_TEST_PROJECT_ID);
-            }
-          }
-
           await next();
 
           // Stamp agent responses with the serving agent's prompt hash so
