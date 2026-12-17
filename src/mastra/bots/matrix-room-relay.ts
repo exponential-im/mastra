@@ -300,8 +300,9 @@ export class MatrixRoomRelay {
 
     const { rows } = await appRequest<{ rows?: OutboxRow[] }>('/api/matrix-gateway/room-outbox');
     // A row for a room we do not know as linked is dropped, so be sure first.
-    if (rows?.some((row) => !this.isLinked(row.roomId)) && !(await this.refreshLinkedRooms())) {
-      throw new Error('the linked rooms could not be read');
+    if (rows?.some((row) => !this.isLinked(row.roomId))) {
+      if (!(await this.refreshLinkedRooms())) throw new Error('the linked rooms could not be read');
+      await this.onLinkedRooms();
     }
     const blockedRuns = new Set<string>(); // a run's rows are posted in order
     for (const row of rows ?? []) {
