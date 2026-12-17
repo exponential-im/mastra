@@ -159,7 +159,7 @@ export class MatrixRoomRelay {
       senderName: displayName(room, sender),
       body: text.slice(0, MAX_BODY_CHARS),
       sentAt: event.getTs(),
-      threadMessages: rootEventId ? await this.readThread(room, rootEventId, eventId) : [],
+      threadMessages: rootEventId ? await this.readThread(room, rootEventId, event) : [],
     };
     let result: MentionResult;
     try {
@@ -183,8 +183,10 @@ export class MatrixRoomRelay {
           timeoutMs: MENTION_TIMEOUT_MS,
           body,
         });
-        // After a lost response, "already open" is this mention's own Room Action.
-        return attempt > 0 && result.status === 'already_open' ? { status: 'queued' } : result;
+        // After a lost response, "already open" can be this mention's own Room
+        // Action. It surely is when the mention started the thread.
+        const startedThread = body.threadRootEventId === body.eventId;
+        return attempt > 0 && startedThread && result.status === 'already_open' ? { status: 'queued' } : result;
       } catch (error) {
         const delay = MENTION_RETRY_DELAYS_MS[attempt];
         if (delay === undefined || (error instanceof AppRequestError && error.isPermanent)) throw error;
@@ -224,7 +226,7 @@ export class MatrixRoomRelay {
   }
 
   /** The thread's messages before the mention, oldest first. Nothing else in the room is read. */
-  private async readThread(room: MatrixRoomLike, rootEventId: string, mentionEventId: string): Promise<ThreadMessage[]> {
+  private async readThread(room: MatrixRoomLike, rootEventId: string, mention: MatrixEventLike): Promise<ThreadMessage[]> {
     const client = this.getClient();
     if (!client) return [];
     try {
@@ -232,8 +234,13 @@ export class MatrixRoomRelay {
         client.fetchRoomEvent(room.roomId, rootEventId),
         client.fetchRelations(room.roomId, rootEventId, 'm.thread', null, { dir: 'b', limit: THREAD_MESSAGES }),
       ]);
-      const mentionAt = replies.chunk.findIndex((reply) => reply.event_id === mentionEventId);
-      return [...replies.chunk.slice(mentionAt + 1), root].reverse().flatMap((event) => {
+      const mentionAt = replies.chunk.findIndex((reply) => reply.event_id === mention.getId());
+      const earlier =
+        mentionAt >= 0
+          ? replies.chunk.slice(mentionAt + 1)
+          : // Not on this page: go by the time, so nothing said after the question comes with it.
+            replies.chunk.filter((reply) => (reply.origin_server_ts ?? Infinity) <= (mention.getTs() ?? 0));
+      return [...earlier, root].reverse().flatMap((event) => {
         const body = messageText(event.content ?? {});
         if (!body || !event.event_id || !event.sender) return [];
         return {
@@ -322,6 +329,8 @@ export class MatrixRoomRelay {
   /** Show one change of a run: its message in the thread, and the reaction on the mention. */
   private async deliver(row: OutboxRow): Promise<void> {
     const room = this.getClient()?.getRoom(row.roomId);
+    // Invited back, and about to join: the row waits for the next read.
+    if (room?.getMyMembership() === 'invite') throw new Error(`not in ${row.roomId} yet`);
     if (!room || room.getMyMembership() !== 'join' || !this.mayPostIn(room)) {
       logger.info(`🔇 Outbox row ${row.id} (${row.kind}) not posted: ${row.roomId} is not a linked room we are in`);
       return;

@@ -1083,6 +1083,11 @@ export class MatrixGateway {
    * encrypted, or encrypted since).
    */
   private async settleLinkedRooms(): Promise<void> {
+    // A two-member team room looks like a DM until its link is known.
+    const taken = [...this.mappings.values()].filter((m) => m.roomId && this.roomRelay.isLinked(m.roomId));
+    for (const mapping of taken) mapping.roomId = null;
+    if (taken.length > 0) this.rebuildCanonicalRooms();
+
     const waiting = [...this.undecidedRooms];
     this.undecidedRooms.clear();
     const encrypted = (this.client?.getRooms() ?? []).filter(

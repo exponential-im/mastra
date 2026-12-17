@@ -309,6 +309,17 @@ describe('which rooms the bot stays in', () => {
     expect(client.leave).toHaveBeenCalledWith(TEAM);
   });
 
+  it('gives a linked room back when it was taken for a DM before the links were known', async () => {
+    const room = makeRoom([BOT, ADA]);
+    const gateway = new MatrixGateway(makeClient(room));
+    await gateway.loadMappingsFromApp();
+    gateway.rebuildCanonicalRooms();
+    expect(gateway.getMappingByMxid(ADA)?.roomId).toBe(TEAM);
+
+    await gateway.roomRelay.tick();
+    expect(gateway.getMappingByMxid(ADA)?.roomId).toBeNull();
+  });
+
   it('decides later, in silence, when the app cannot be read', async () => {
     app.rooms = [];
     app.fail['GET assistant-rooms'] = 503;
@@ -424,6 +435,19 @@ describe('threads', () => {
     });
   });
 
+  it('leaves out what was said after a mention that is not on the page', async () => {
+    const room = makeRoom();
+    const client = makeClient(room, {
+      fetchRoomEvent: vi.fn(async () => raw('$root', BO, text('Ship on Friday?'), 1)),
+      fetchRelations: vi.fn(async () => ({
+        chunk: [raw('$later', BO, text('after'), 5), raw('$before', BO, text('before'), 3)],
+      })),
+    });
+    const gateway = await startGateway(client);
+    await gateway._handleTimelineEventForTest(message('@zoe is it safe?', inThread, { ts: 4 }), room);
+    expect(app.mentions[0].threadMessages.map((m: { eventId: string }) => m.eventId)).toEqual(['$root', '$before']);
+  });
+
   it('uses the mention as the root, and reads nothing from the room, outside a thread', async () => {
     const room = makeRoom();
     const client = makeClient(room);
@@ -518,6 +542,21 @@ describe('mentions the app does not queue', () => {
 
     expect(app.mentions).toHaveLength(1);
     expect(postedInThread(client, '$m1')).toEqual([]);
+  });
+
+  it('still points at an earlier question of the thread after a retry', async () => {
+    vi.useFakeTimers();
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    app.fail['POST room-mentions'] = 500;
+    const asked = ask(gateway, room, '$m1', ADA, '$root');
+    await vi.advanceTimersByTimeAsync(1_000);
+    app.fail = {};
+    app.mentionResult = { status: 'already_open', actionId: 'a1', actionUrl: 'https://app/actions/a1' };
+    await vi.advanceTimersByTimeAsync(1_000);
+    await asked;
+    expect(postedInThread(client, '$root')).toEqual([expect.stringContaining('(https://app/actions/a1)')]);
   });
 
   it('says so in the thread when the app stays down', async () => {
@@ -668,6 +707,13 @@ describe('what a run shows in the room', () => {
     await gateway.roomRelay.tick();
     expect(client.http.authedRequest).not.toHaveBeenCalled();
     expect(app.rows).toEqual([]);
+  });
+
+  it('keeps a row for a room it is about to join', async () => {
+    const gateway = await startGateway(makeClient(makeRoom(undefined, { membership: 'invite' })));
+    app.rows = [row('succeeded', 'hi')];
+    await gateway.roomRelay.tick();
+    expect(app.rows).toHaveLength(1);
   });
 
   it('leaves the rows in the app while the linked rooms cannot be read', async () => {
