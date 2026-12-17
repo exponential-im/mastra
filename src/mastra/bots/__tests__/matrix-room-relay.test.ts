@@ -213,3 +213,90 @@ describe('tracer', () => {
     expect(reads()).toBe(3);
   });
 });
+
+describe('which rooms the bot stays in', () => {
+  const invite = { userId: BOT, membership: 'invite', roomId: TEAM };
+
+  it('stays, without a notice, in a room that was linked just before the invite', async () => {
+    app.rooms = [];
+    const client = makeClient(makeRoom(undefined, { membership: 'invite' }));
+    const gateway = await startGateway(client);
+    app.rooms = [TEAM];
+
+    await gateway._handleMembershipForTest(invite);
+
+    expect(client.joinRoom).toHaveBeenCalledWith(TEAM);
+    expect(client.sendTextMessage).not.toHaveBeenCalled();
+    expect(client.leave).not.toHaveBeenCalled();
+  });
+
+  it('posts the notice and leaves a multi-user room with no link', async () => {
+    app.rooms = ['!other:syntro.fi'];
+    const client = makeClient(makeRoom(undefined, { membership: 'invite' }));
+    const gateway = await startGateway(client);
+
+    await gateway._handleMembershipForTest(invite);
+
+    expect(client.sendTextMessage).toHaveBeenCalledWith(TEAM, expect.stringContaining('direct messages'));
+    expect(client.leave).toHaveBeenCalledWith(TEAM);
+  });
+
+  it.each([{ linked: true }, { linked: false }])('leaves an encrypted room (linked: $linked)', async ({ linked }) => {
+    app.rooms = linked ? [TEAM] : [];
+    const client = makeClient(makeRoom(undefined, { membership: 'invite', encrypted: true }));
+    const gateway = await startGateway(client);
+
+    await gateway._handleMembershipForTest(invite);
+
+    expect(client.leave).toHaveBeenCalledWith(TEAM);
+  });
+
+  it('leaves a room it is already in when the room is linked but encrypted', async () => {
+    const client = makeClient(makeRoom(undefined, { encrypted: true }));
+    const gateway = new MatrixGateway(client);
+
+    await gateway.roomRelay.tick();
+
+    expect(client.leave).toHaveBeenCalledWith(TEAM);
+  });
+
+  it('decides later, in silence, when the app cannot be read', async () => {
+    app.rooms = [];
+    app.fail['GET assistant-rooms'] = 503;
+    const client = makeClient(makeRoom(undefined, { membership: 'invite' }));
+    const gateway = new MatrixGateway(client);
+
+    await gateway._handleMembershipForTest(invite);
+    expect(client.sendTextMessage).not.toHaveBeenCalled();
+    expect(client.leave).not.toHaveBeenCalled();
+
+    app.fail = {};
+    await gateway.roomRelay.tick();
+    expect(client.leave).toHaveBeenCalledWith(TEAM);
+  });
+
+  it('stops acting in a room when its link is turned off', async () => {
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    app.mentionResult = { status: 'not_linked' };
+
+    await gateway._handleTimelineEventForTest(message('@zoe one'), room);
+    await gateway._handleTimelineEventForTest(message('@zoe two', {}, { id: '$two' }), room);
+
+    expect(app.mentions).toHaveLength(1);
+    expect(sent(client, 'm.room.message')).toEqual([]);
+    expect(client.leave).not.toHaveBeenCalled();
+  });
+
+  it('does not take a linked room with one other member for a DM', async () => {
+    const room = makeRoom([BOT, ADA]);
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+
+    gateway.rebuildCanonicalRooms();
+    await gateway._handleTimelineEventForTest(message('no mention here'), room);
+
+    expect(gateway.getMappingByMxid(ADA)?.roomId).toBeNull();
+  });
+});

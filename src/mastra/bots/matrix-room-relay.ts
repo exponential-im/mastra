@@ -18,7 +18,7 @@ const logger = createLogger({ name: 'MatrixRoomRelay', level: 'info' });
 
 const OUTBOX_INTERVAL_MS = 5_000;
 const OUTBOX_MIN_PAUSE_MS = 250; // after a read that itself took the whole interval
-const LINKED_ROOMS_MAX_AGE_MS = 60_000;
+const LINKED_ROOMS_MAX_AGE_MS = 15_000; // how long a room acts on a link that was just turned off
 const MENTION_TIMEOUT_MS = 30_000; // a first mention may create the sender's Assistant
 const MAX_BODY_CHARS = 20_000; // the app's limit for one message
 const MAX_NAME_CHARS = 200;
@@ -53,7 +53,11 @@ export class MatrixRoomRelay {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
 
-  constructor(private readonly getClient: () => MatrixClientLike | null) {}
+  constructor(
+    private readonly getClient: () => MatrixClientLike | null,
+    /** Called by the loop after each successful read of the linked rooms. */
+    private readonly onLinkedRooms: () => Promise<void>,
+  ) {}
 
   // ─── Linked rooms ───────────────────────────────────────────────────────
 
@@ -108,6 +112,7 @@ export class MatrixRoomRelay {
         threadMessages: [],
       },
     });
+    if (result.status === 'not_linked') this.linkedRooms.delete(place.roomId); // turned off since the last read
     logger.info(`📨 Mention ${eventId} in ${place.roomId}: ${result.status}`);
   }
 
@@ -139,7 +144,9 @@ export class MatrixRoomRelay {
 
   /** One pass: refresh the linked rooms when due, then post and acknowledge each waiting row. */
   async tick(): Promise<void> {
-    if (Date.now() - this.linkedRoomsReadAt >= LINKED_ROOMS_MAX_AGE_MS) await this.refreshLinkedRooms();
+    if (Date.now() - this.linkedRoomsReadAt >= LINKED_ROOMS_MAX_AGE_MS) {
+      if (await this.refreshLinkedRooms()) await this.onLinkedRooms();
+    }
 
     const { rows } = await appRequest<{ rows?: OutboxRow[] }>('/api/matrix-gateway/room-outbox');
     for (const row of rows ?? []) {

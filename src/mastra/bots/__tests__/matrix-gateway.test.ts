@@ -532,6 +532,7 @@ describe('paired DM agent chat', () => {
 
     await gateway._handleTimelineEventForTest(
       {
+        getId: () => '$media',
         getType: () => 'm.room.message',
         getSender: () => USER_MXID,
         getContent: () => ({ msgtype: 'm.image', url: 'mxc://x' }),

@@ -258,7 +258,9 @@ export class MatrixGateway {
   private lastMappingRefreshAt = 0; // rate-limits miss-driven re-reads
   private mappingRefreshInFlight: Promise<boolean> | null = null;
   /** Mentions in linked team rooms, and the answers to them (app ADR-0094). */
-  readonly roomRelay = new MatrixRoomRelay(() => this.client);
+  readonly roomRelay = new MatrixRoomRelay(() => this.client, () => this.settleLinkedRooms());
+  /** Joined on an invite while the app could not say whether the room is linked. */
+  private readonly undecidedRooms = new Set<string>();
 
   constructor(
     private readonly injectedClient: MatrixClientLike | null = null,
@@ -533,6 +535,7 @@ export class MatrixGateway {
       if (room.getMyMembership() !== 'join') continue;
       const members = room.getJoinedMembers();
       if (members.length !== 2) continue;
+      if (this.roomRelay.isLinked(room.roomId)) continue; // a small team room, not a DM
       const other = members.find((m) => m.userId !== botUserId);
       if (!other) continue;
       const mapping = this.mappings.get(other.userId);
@@ -555,7 +558,7 @@ export class MatrixGateway {
 
     if (this.isInitialSyncReplay(event)) return;
 
-    if (this.roomRelay.isLinked(room.roomId)) {
+    if (this.classifyRoom(room) === 'linked') {
       await this.roomRelay.handleRoomMessage(event, room);
       return;
     }
@@ -907,10 +910,14 @@ export class MatrixGateway {
   /**
    * The one place that decides whether a room is somewhere the bot operates.
    * Both the invite guardrail and the timeline handler consult it, so the
-   * DM-only rule cannot drift between "rooms we stay in" and "rooms we talk in".
+   * rule cannot drift between "rooms we stay in" and "rooms we talk in".
+   *
+   * Encryption comes first: a link does not make a room readable. A `linked`
+   * room has an Assistant link in the app (app ADR-0094, amending ADR-0043).
    */
-  private classifyRoom(room: MatrixRoomLike): 'dm' | 'encrypted' | 'multi-user' {
+  private classifyRoom(room: MatrixRoomLike): 'dm' | 'encrypted' | 'linked' | 'multi-user' {
     if (this.isRoomEncrypted(room)) return 'encrypted';
+    if (this.roomRelay.isLinked(room.roomId)) return 'linked';
     if (this.roomMemberCount(room) > 2) return 'multi-user';
     return 'dm';
   }
@@ -939,6 +946,10 @@ export class MatrixGateway {
       const room = this.client.getRoom(member.roomId);
       if (!room) return;
       if (room.getMyMembership() !== 'join') return; // already gone (or a replayed join)
+      if (this.classifyRoom(room) === 'linked') {
+        mapping.roomId = null; // it is a team room now; the owner pairs again for a DM
+        return;
+      }
       if (this.roomMemberCount(room) > 2) {
         await this.client.sendTextMessage(
           member.roomId,
@@ -962,10 +973,27 @@ export class MatrixGateway {
     if (this.client.getRoom(roomId)?.getMyMembership() === 'join') return;
 
     await this.client.joinRoom(roomId);
-    const room = this.client.getRoom(roomId);
-    if (!room) return;
+    await this.settleRoom(roomId);
+  }
 
-    const verdict = this.classifyRoom(room);
+  /** Stay in a room we have just joined, or say why not and leave. */
+  private async settleRoom(roomId: string): Promise<void> {
+    const room = this.client?.getRoom(roomId);
+    if (!this.client || !room) return;
+
+    let verdict = this.classifyRoom(room);
+
+    if (verdict === 'multi-user') {
+      // The link may be seconds old: people link a room, then invite the bot.
+      if (!(await this.roomRelay.refreshLinkedRooms())) {
+        // The app did not answer, so "this room is not linked" is not something
+        // we know. Wait, in silence, for the next read that succeeds.
+        this.undecidedRooms.add(roomId);
+        logger.warn(`⚠️ [${INSTANCE_ID}] Linked rooms unavailable — deciding on ${roomId} later`);
+        return;
+      }
+      verdict = this.classifyRoom(room);
+    }
 
     if (verdict === 'encrypted') {
       // Best-effort only: matrix-js-sdk REFUSES to send any event into an
@@ -990,7 +1018,28 @@ export class MatrixGateway {
       await this.client.leave(roomId);
       logger.info(`🚪 [${INSTANCE_ID}] Declined multi-user room ${roomId}`);
     }
-    // 2-member unencrypted room: stay — the timeline handler takes it from here.
+    // Linked room or 2-member unencrypted room: stay — the timeline handler takes it from here.
+  }
+
+  /**
+   * After each successful read of the linked rooms: decide on the rooms that
+   * waited for it, and leave a linked room that is encrypted (linked while
+   * encrypted, or encrypted since).
+   */
+  private async settleLinkedRooms(): Promise<void> {
+    const waiting = [...this.undecidedRooms];
+    this.undecidedRooms.clear();
+    const encrypted = (this.client?.getRooms() ?? []).filter(
+      (room) => room.getMyMembership() === 'join' && this.roomRelay.isLinked(room.roomId) && this.isRoomEncrypted(room),
+    );
+    for (const roomId of new Set([...waiting, ...encrypted.map((room) => room.roomId)])) {
+      try {
+        await this.settleRoom(roomId);
+      } catch (error) {
+        logger.error(`❌ [${INSTANCE_ID}] Could not settle room ${roomId}:`, error);
+        captureException(error, { operation: 'matrixGateway.settleRoom' });
+      }
+    }
   }
 
   /**
