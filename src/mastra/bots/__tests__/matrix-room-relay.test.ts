@@ -1,0 +1,215 @@
+/**
+ * Matrix room relay, the gateway side (app ADR-0094), through `MatrixGateway`
+ * with a fake Matrix client and a fake app behind `fetch`.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { MatrixGateway, type MatrixClientLike, type MatrixEventLike, type MatrixRoomLike } from '../matrix-gateway.js';
+import type { OutboxRow } from '../matrix-room-relay.js';
+
+const BOT = '@zoe:syntro.fi';
+const ADA = '@ada:syntro.fi';
+const BO = '@bo:syntro.fi';
+const TEAM = '!team:syntro.fi';
+
+// ─── The fake app ───────────────────────────────────────────────────────────
+
+let app: {
+  mappings: Array<{ mxid: string; userId: string }>;
+  rooms: string[];
+  rows: OutboxRow[];
+  mentionResult: Record<string, unknown>;
+  /** Paths that answer with this status instead. */
+  fail: Record<string, number>;
+  mentions: Array<Record<string, any>>;
+  acknowledged: string[];
+};
+
+const json = (body: unknown, status = 200) =>
+  ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) }) as unknown as Response;
+
+async function fakeApp(url: unknown, init?: RequestInit): Promise<Response> {
+  const path = new URL(String(url)).pathname.replace('/api/matrix-gateway/', '');
+  expect((init?.headers as Record<string, string>)['X-Gateway-Secret']).toBe('test-gateway-secret');
+  const key = `${init?.method ?? 'GET'} ${path}`;
+  if (app.fail[key]) return json({ error: 'no' }, app.fail[key]);
+  const body = init?.body ? JSON.parse(init.body as string) : null;
+  switch (key) {
+    case 'GET mappings':
+      return json({ mappings: app.mappings });
+    case 'GET assistant-rooms':
+      return json({ rooms: app.rooms.map((roomId) => ({ roomId, workspaceId: 'ws-1', projectId: null })) });
+    case 'POST room-mentions':
+      app.mentions.push(body);
+      return json(app.mentionResult);
+    case 'GET room-outbox':
+      return json({ rows: app.rows });
+    case 'POST room-outbox':
+      app.acknowledged.push(...body.ids);
+      app.rows = app.rows.filter((row) => !body.ids.includes(row.id));
+      return json({ acknowledged: body.ids.length });
+    default:
+      throw new Error(`unexpected request: ${key}`);
+  }
+}
+
+// ─── The fake homeserver ────────────────────────────────────────────────────
+
+function makeClient(room: MatrixRoomLike, overrides: Partial<MatrixClientLike> = {}) {
+  return {
+    startClient: vi.fn(async () => {}),
+    stopClient: vi.fn(),
+    on: vi.fn(),
+    getUserId: () => BOT,
+    getRooms: vi.fn(() => [room]),
+    getRoom: vi.fn((roomId: string) => (roomId === room.roomId ? room : null)),
+    createRoom: vi.fn(async () => ({ room_id: '!dm:syntro.fi' })),
+    sendTextMessage: vi.fn(async () => ({})),
+    sendEvent: vi.fn(async () => ({ event_id: '$sent' })),
+    sendTyping: vi.fn(async () => ({})),
+    joinRoom: vi.fn(async () => ({})),
+    leave: vi.fn(async () => ({})),
+    ...overrides,
+  } satisfies MatrixClientLike;
+}
+
+function makeRoom(members = [BOT, ADA, BO], options: { roomId?: string; membership?: string; encrypted?: boolean } = {}): MatrixRoomLike {
+  return {
+    roomId: options.roomId ?? TEAM,
+    getJoinedMembers: () => members.map((userId) => ({ userId })),
+    getMyMembership: () => options.membership ?? 'join',
+    getMember: (userId) => ({ rawDisplayName: userId === ADA ? 'Ada' : userId }),
+    currentState: { getStateEvents: (type) => (options.encrypted && type === 'm.room.encryption' ? {} : null) },
+  };
+}
+
+function message(body: string, extra: Record<string, unknown> = {}, options: { id?: string; sender?: string; ts?: number } = {}): MatrixEventLike {
+  return {
+    getId: () => options.id ?? '$mention',
+    getType: () => 'm.room.message',
+    getSender: () => options.sender ?? ADA,
+    getContent: () => ({ msgtype: 'm.text', body, ...extra }),
+    getRoomId: () => TEAM,
+    getTs: () => options.ts ?? 1_800_000_000_000,
+  };
+}
+
+const row = (kind: string, body: string | null, extra: Partial<OutboxRow> = {}): OutboxRow => ({
+  id: `row-${kind}`,
+  runId: 'run-1',
+  roomId: TEAM,
+  threadRootEventId: '$root',
+  mentionEventId: '$mention',
+  kind,
+  body,
+  ...extra,
+});
+
+/** A gateway that has read the app, with Ada paired and the team room linked. */
+async function startGateway(client: MatrixClientLike): Promise<MatrixGateway> {
+  const gateway = new MatrixGateway(client);
+  await gateway.loadMappingsFromApp();
+  await gateway.roomRelay.refreshLinkedRooms();
+  return gateway;
+}
+
+/** The contents of every `type` event the gateway sent. */
+const sent = (client: MatrixClientLike, type: string) =>
+  vi.mocked(client.sendEvent).mock.calls.filter((call) => call[1] === type).map((call) => ({ roomId: call[0], content: call[2] as any, txnId: call[3] }));
+
+beforeEach(() => {
+  process.env.GATEWAY_SECRET = 'test-gateway-secret';
+  app = {
+    mappings: [{ mxid: ADA, userId: 'ada' }],
+    rooms: [TEAM],
+    rows: [],
+    mentionResult: { status: 'queued', actionId: 'action-1', actionUrl: 'https://app/actions/action-1' },
+    fail: {},
+    mentions: [],
+    acknowledged: [],
+  };
+  vi.stubGlobal('fetch', vi.fn(fakeApp));
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('tracer', () => {
+  it('sends a mention in a linked room to the app, and posts the answer from the outbox in the thread', async () => {
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+
+    await gateway._handleTimelineEventForTest(message('@zoe what is on the agenda?'), room);
+
+    expect(app.mentions).toEqual([
+      {
+        roomId: TEAM,
+        eventId: '$mention',
+        threadRootEventId: '$mention',
+        senderMxid: ADA,
+        senderName: 'Ada',
+        body: '@zoe what is on the agenda?',
+        sentAt: 1_800_000_000_000,
+        threadMessages: [],
+      },
+    ]);
+
+    app.rows = [row('succeeded', "**Aria** (Ada's assistant): budget, hiring", { threadRootEventId: '$mention' })];
+    await gateway.roomRelay.tick();
+
+    expect(sent(client, 'm.room.message')).toEqual([
+      {
+        roomId: TEAM,
+        txnId: 'outbox-row-succeeded',
+        content: {
+          msgtype: 'm.text',
+          body: "**Aria** (Ada's assistant): budget, hiring",
+          format: 'org.matrix.custom.html',
+          formatted_body: expect.stringContaining('<strong>Aria</strong>'),
+          'm.mentions': {},
+          'm.relates_to': {
+            rel_type: 'm.thread',
+            event_id: '$mention',
+            is_falling_back: true,
+            'm.in_reply_to': { event_id: '$mention' },
+          },
+        },
+      },
+    ]);
+    expect(app.acknowledged).toEqual(['row-succeeded']);
+    // Nothing outside the thread.
+    expect(client.sendTextMessage).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges again, and does not post again, when an acknowledgement fails', async () => {
+    const client = makeClient(makeRoom());
+    const gateway = await startGateway(client);
+    app.rows = [row('succeeded', 'done')];
+    app.fail['POST room-outbox'] = 503;
+    await gateway.roomRelay.tick().catch(() => undefined);
+    app.fail = {};
+    await gateway.roomRelay.tick();
+
+    expect(sent(client, 'm.room.message')).toHaveLength(1);
+    expect(app.acknowledged).toEqual(['row-succeeded']);
+  });
+
+  it('reads the outbox every 5 seconds until it is stopped', async () => {
+    vi.useFakeTimers();
+    const gateway = await startGateway(makeClient(makeRoom()));
+    const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/room-outbox')).length;
+
+    gateway.roomRelay.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toBe(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reads()).toBe(3);
+
+    gateway.roomRelay.stop();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(reads()).toBe(3);
+  });
+});

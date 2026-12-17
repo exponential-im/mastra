@@ -14,6 +14,8 @@ import {
 } from '../utils/gateway-shared.js';
 import { markdownToMatrixHtml } from '../utils/matrix-format.js';
 import { captureException, captureAuthFailure } from '../utils/sentry.js';
+import { appBaseUrl, gatewaySecret } from './matrix-app.js';
+import { MatrixRoomRelay } from './matrix-room-relay.js';
 
 const logger = createLogger({
   name: 'MatrixGateway',
@@ -26,15 +28,6 @@ const INSTANCE_ID = `mx-gateway-${Date.now()}-${Math.random().toString(36).slice
 const GATEWAY_PORT = parseInt(process.env.MATRIX_GATEWAY_PORT || '4114', 10);
 const PAIRING_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const INSTRUCTION_COOLDOWN_MS = 5 * 60 * 1000; // don't spam unpaired senders
-
-// Token refresh configuration — read at call time (not module load) so env
-// set after import (tests, late dotenv) is honored.
-function appBaseUrl(): string {
-  return process.env.TODO_APP_BASE_URL || 'http://localhost:3000';
-}
-function gatewaySecret(): string | undefined {
-  return process.env.GATEWAY_SECRET || process.env.WHATSAPP_GATEWAY_SECRET;
-}
 
 const MXID_PATTERN = /^@[^:\s]+:\S+$/;
 const PAIRING_CODE_PATTERN = /^[0-9A-F]{6}$/;
@@ -87,6 +80,7 @@ export interface MatrixRoomLike {
   getJoinedMembers(): MatrixRoomMemberLike[];
   getMyMembership(): string | null;
   getInvitedAndJoinedMemberCount?(): number;
+  getMember?(userId: string): { rawDisplayName?: string } | null;
   currentState?: {
     getStateEvents(eventType: string, stateKey: string): unknown;
   };
@@ -99,6 +93,7 @@ export interface MatrixMembershipLike {
 }
 
 export interface MatrixEventLike {
+  getId(): string | undefined;
   getType(): string;
   getSender(): string | undefined;
   getContent(): Record<string, unknown>;
@@ -124,6 +119,7 @@ export interface MatrixClientLike {
     roomId: string,
     eventType: string,
     content: Record<string, unknown>,
+    txnId?: string,
   ): Promise<unknown>;
   sendTyping(roomId: string, isTyping: boolean, timeoutMs: number): Promise<unknown>;
   joinRoom(roomId: string): Promise<unknown>;
@@ -261,6 +257,8 @@ export class MatrixGateway {
   private mappingsLoadedAt = 0; // last successful read from the app; 0 = never
   private lastMappingRefreshAt = 0; // rate-limits miss-driven re-reads
   private mappingRefreshInFlight: Promise<boolean> | null = null;
+  /** Mentions in linked team rooms, and the answers to them (app ADR-0094). */
+  readonly roomRelay = new MatrixRoomRelay(() => this.client);
 
   constructor(
     private readonly injectedClient: MatrixClientLike | null = null,
@@ -291,6 +289,7 @@ export class MatrixGateway {
     }
 
     await this.loadMappingsWithRetry();
+    await this.roomRelay.refreshLinkedRooms(); // a failed read is retried by the relay's loop
 
     try {
       if (this.injectedClient) {
@@ -332,6 +331,8 @@ export class MatrixGateway {
           logger.error(`❌ [${INSTANCE_ID}] Invite reconciliation failed:`, error);
           captureException(error, { operation: 'matrixGateway.reconcileInvites' });
         });
+        // Only now: before the first sync the client knows none of its rooms.
+        this.roomRelay.start();
       } else if (state === 'ERROR') {
         // startClient retries transient sync errors itself; just log.
         logger.warn(`⚠️ [${INSTANCE_ID}] Sync error state (client will retry)`);
@@ -553,6 +554,11 @@ export class MatrixGateway {
     if (!sender || sender === this.client.getUserId()) return;
 
     if (this.isInitialSyncReplay(event)) return;
+
+    if (this.roomRelay.isLinked(room.roomId)) {
+      await this.roomRelay.handleRoomMessage(event, room);
+      return;
+    }
 
     const content = event.getContent();
     const senderMapping = this.mappings.get(sender);
@@ -1437,6 +1443,7 @@ export class MatrixGateway {
     if (this.pairingCleanupInterval) {
       clearInterval(this.pairingCleanupInterval);
     }
+    this.roomRelay.stop();
 
     if (this.client) {
       try {
