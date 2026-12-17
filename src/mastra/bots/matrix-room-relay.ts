@@ -1,7 +1,7 @@
 import { createLogger } from '../utils/logger.js';
 import { markdownToMatrixHtml } from '../utils/matrix-format.js';
 import { captureException } from '../utils/sentry.js';
-import { appRequest } from './matrix-app.js';
+import { AppRequestError, appRequest } from './matrix-app.js';
 import type { MatrixClientLike, MatrixEventLike, MatrixRoomLike } from './matrix-gateway.js';
 import { mentionsBot, messageText, threadRootOf } from './matrix-mention.js';
 
@@ -21,6 +21,9 @@ const OUTBOX_INTERVAL_MS = 5_000;
 const OUTBOX_MIN_PAUSE_MS = 250; // after a read that itself took the whole interval
 const LINKED_ROOMS_MAX_AGE_MS = 15_000; // how long a room acts on a link that was just turned off
 const MENTION_TIMEOUT_MS = 30_000; // a first mention may create the sender's Assistant
+const MENTION_RETRY_DELAYS_MS = [2_000, 10_000];
+const MATRIX_TIMEOUT_MS = 15_000;
+const REMEMBERED = 1_000; // events and replies kept in memory to not act on one twice
 const MAX_BODY_CHARS = 20_000; // the app's limit for one message
 const MAX_NAME_CHARS = 200;
 const THREAD_MESSAGES = 100; // the app keeps the newest 8,000 characters, and takes 200 messages at most
@@ -49,10 +52,23 @@ interface ThreadMessage {
   sentAt: number | null;
 }
 
-/** What the app answers to a mention (`RoomMentionResult` in the app). */
+/**
+ * What the app answers to a mention (`RoomMentionResult` in the app):
+ * `queued`, `already_open`, `refused`, `unpaired` or `not_linked`. A status
+ * this version does not know needs no reply.
+ */
 export interface MentionResult {
   status: string;
+  /** `refused`: why, worded for the room. */
+  message?: string;
+  /** `already_open`: the thread's Room Action. */
+  actionUrl?: string;
 }
+
+const PAIRING_REPLY =
+  "You haven't connected your Exponential account yet, so I can't take your question.\n\n" +
+  'Connect here: https://www.exponential.im/settings/assistant. Then ask again.';
+const UNREACHABLE_REPLY = 'I could not reach Exponential, so I did not take this question. Please ask again in a few minutes.';
 
 export class MatrixRoomRelay {
   /** Rooms with an active Assistant link; empty until the app has been read once. */
@@ -61,6 +77,10 @@ export class MatrixRoomRelay {
   private linkedRoomsRead: Promise<boolean> | null = null;
   /** Rows posted whose acknowledgement failed: acknowledge again, never post again. */
   private readonly postedRows = new Set<string>();
+  /** Mentions taken; a sync can deliver one event twice. */
+  private readonly takenMentions = new Set<string>();
+  /** Replies given: each reason once per sender in a thread. */
+  private readonly givenReplies = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
 
@@ -68,6 +88,8 @@ export class MatrixRoomRelay {
     private readonly getClient: () => MatrixClientLike | null,
     /** Called by the loop after each successful read of the linked rooms. */
     private readonly onLinkedRooms: () => Promise<void>,
+    /** True when this sender may get pairing instructions now (shared cooldown with the DM reply). */
+    private readonly mayInstruct: (mxid: string) => boolean,
   ) {}
 
   // ─── Linked rooms ───────────────────────────────────────────────────────
@@ -110,6 +132,7 @@ export class MatrixRoomRelay {
     const text = messageText(content);
     if (!eventId || !sender || !botUserId || !text) return;
     if (!mentionsBot(content, text, botUserId)) return;
+    if (!addNew(this.takenMentions, eventId)) return;
 
     const rootEventId = threadRootOf(content);
     const place: RelayPlace = {
@@ -117,21 +140,75 @@ export class MatrixRoomRelay {
       threadRootEventId: rootEventId ?? eventId,
       mentionEventId: eventId,
     };
-    const result = await appRequest<MentionResult>('/api/matrix-gateway/room-mentions', {
-      timeoutMs: MENTION_TIMEOUT_MS,
-      body: {
-        roomId: place.roomId,
-        eventId,
-        threadRootEventId: place.threadRootEventId,
-        senderMxid: sender,
-        senderName: displayName(room, sender),
-        body: text.slice(0, MAX_BODY_CHARS),
-        sentAt: event.getTs(),
-        threadMessages: rootEventId ? await this.readThread(room, rootEventId, eventId) : [],
-      },
-    });
-    if (result.status === 'not_linked') this.linkedRooms.delete(place.roomId); // turned off since the last read
+    const mention = {
+      roomId: place.roomId,
+      eventId,
+      threadRootEventId: place.threadRootEventId,
+      senderMxid: sender,
+      senderName: displayName(room, sender),
+      body: text.slice(0, MAX_BODY_CHARS),
+      sentAt: event.getTs(),
+      threadMessages: rootEventId ? await this.readThread(room, rootEventId, eventId) : [],
+    };
+    let result: MentionResult;
+    try {
+      result = await this.sendMention(mention);
+    } catch (error) {
+      logger.error(`❌ Mention ${eventId} in ${place.roomId} was not taken:`, error);
+      captureException(error, { operation: 'matrixRoomRelay.sendMention' });
+      await this.reply(place, UNREACHABLE_REPLY);
+      return;
+    }
     logger.info(`📨 Mention ${eventId} in ${place.roomId}: ${result.status}`);
+    await this.answerMention(place, sender, result);
+  }
+
+  /** Ask the app, again when it fails: it finishes a mention that it took only in part. */
+  private async sendMention(body: Record<string, unknown>): Promise<MentionResult> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const result = await appRequest<MentionResult>('/api/matrix-gateway/room-mentions', {
+          timeoutMs: MENTION_TIMEOUT_MS,
+          body,
+        });
+        // After a lost response, "already open" is this mention's own Room Action.
+        return attempt > 0 && result.status === 'already_open' ? { status: 'queued' } : result;
+      } catch (error) {
+        const delay = MENTION_RETRY_DELAYS_MS[attempt];
+        if (delay === undefined || (error instanceof AppRequestError && error.isPermanent)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+
+  /** Reply in the thread when no run will answer. The outbox answers for `queued`. */
+  private async answerMention(place: RelayPlace, sender: string, result: MentionResult): Promise<void> {
+    switch (result.status) {
+      case 'not_linked': // turned off since the last read
+        this.linkedRooms.delete(place.roomId);
+        return;
+      case 'unpaired':
+        if (this.mayInstruct(sender)) await this.reply(place, PAIRING_REPLY);
+        return;
+      case 'refused':
+        return this.replyOnce(place, sender, result.message ?? 'I cannot take this question.');
+      case 'already_open':
+        return this.replyOnce(
+          place,
+          sender,
+          'I already have a question of yours in this thread' +
+            `${result.actionUrl ? `: [Open the Action](${result.actionUrl})` : ''}. To ask something else, start a new thread.`,
+        );
+    }
+  }
+
+  private async replyOnce(place: RelayPlace, sender: string, text: string): Promise<void> {
+    const key = [place.roomId, place.threadRootEventId, sender, text].join('\n');
+    if (addNew(this.givenReplies, key)) await this.reply(place, text);
+  }
+
+  private reply(place: RelayPlace, text: string): Promise<void> {
+    return this.postInThread(place, text, `reply-${place.mentionEventId}`);
   }
 
   /** The thread's messages before the mention, oldest first. Nothing else in the room is read. */
@@ -213,16 +290,14 @@ export class MatrixRoomRelay {
   }
 
   /** The only way the relay speaks: in the thread of the mention. */
-  private async postInThread(place: RelayPlace, markdown: string, txnId?: string): Promise<void> {
-    const client = this.getClient();
-    if (!client) throw new Error('Matrix client is not connected');
+  private async postInThread(place: RelayPlace, markdown: string, txnId: string): Promise<void> {
     let html: string | null = null;
     try {
       html = markdownToMatrixHtml(markdown);
     } catch (error) {
       captureException(error, { operation: 'matrixRoomRelay.render' }); // plain text still goes out
     }
-    await client.sendEvent(
+    await this.sendEvent(
       place.roomId,
       'm.room.message',
       {
@@ -241,9 +316,38 @@ export class MatrixRoomRelay {
       txnId,
     );
   }
+
+  /**
+   * Send one event. Not the SDK's `sendEvent`: that refuses a transaction id
+   * it has seen, so a send that failed could only be repeated as a new message.
+   */
+  private async sendEvent(
+    roomId: string,
+    type: 'm.room.message' | 'm.reaction',
+    content: Record<string, unknown>,
+    txnId: string,
+  ): Promise<void> {
+    await this.put(['rooms', roomId, 'send', type, txnId], content);
+  }
+
+  private async put(path: string[], body: Record<string, unknown>): Promise<void> {
+    const client = this.getClient();
+    if (!client) throw new Error('Matrix client is not connected');
+    await client.http.authedRequest('PUT', `/${path.map(encodeURIComponent).join('/')}`, undefined, body, {
+      localTimeoutMs: MATRIX_TIMEOUT_MS,
+    });
+  }
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+/** Add a value to a set that keeps its newest entries. False when it was there. */
+function addNew(set: Set<string>, value: string): boolean {
+  if (set.has(value)) return false;
+  set.add(value);
+  if (set.size > REMEMBERED) set.delete(set.values().next().value!);
+  return true;
+}
 
 function displayName(room: MatrixRoomLike, mxid: string): string | null {
   const name = room.getMember?.(mxid)?.rawDisplayName?.trim();

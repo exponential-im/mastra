@@ -69,6 +69,7 @@ function makeClient(room: MatrixRoomLike, overrides: Partial<MatrixClientLike> =
     sendTyping: vi.fn(async () => ({})),
     joinRoom: vi.fn(async () => ({})),
     leave: vi.fn(async () => ({})),
+    http: { authedRequest: vi.fn(async (..._args: any[]): Promise<unknown> => ({})) },
     fetchRoomEvent: vi.fn(async (): Promise<RawMatrixEvent> => ({})),
     fetchRelations: vi.fn(async (): Promise<{ chunk: RawMatrixEvent[] }> => ({ chunk: [] })),
     ...overrides,
@@ -115,9 +116,22 @@ async function startGateway(client: MatrixClientLike): Promise<MatrixGateway> {
   return gateway;
 }
 
-/** The contents of every `type` event the gateway sent. */
+/** Every `type` event the relay sent, read from the requests to the homeserver. */
 const sent = (client: MatrixClientLike, type: string) =>
-  vi.mocked(client.sendEvent).mock.calls.filter((call) => call[1] === type).map((call) => ({ roomId: call[0], content: call[2] as any, txnId: call[3] }));
+  vi.mocked(client.http.authedRequest).mock.calls.flatMap(([method, path, , content]) => {
+    const [, , roomId, action, eventType, txnId] = path.split('/').map(decodeURIComponent);
+    return method === 'PUT' && action === 'send' && eventType === type ? [{ roomId, txnId, content }] : [];
+  });
+
+/** The text of every message the relay posted, all of them in the given thread. */
+function postedInThread(client: MatrixClientLike, rootEventId: string): string[] {
+  expect(client.sendTextMessage).not.toHaveBeenCalled();
+  expect(client.sendEvent).not.toHaveBeenCalled();
+  return sent(client, 'm.room.message').map(({ content }) => {
+    expect(content['m.relates_to']).toMatchObject({ rel_type: 'm.thread', event_id: rootEventId });
+    return content.body;
+  });
+}
 
 beforeEach(() => {
   process.env.GATEWAY_SECRET = 'test-gateway-secret';
@@ -334,7 +348,7 @@ describe('what counts as a mention', () => {
     const gateway = await startGateway(client);
     await gateway._handleTimelineEventForTest(message(body, extra), room);
     expect(app.mentions).toEqual([]);
-    expect(client.sendEvent).not.toHaveBeenCalled();
+    expect(client.http.authedRequest).not.toHaveBeenCalled();
   });
 });
 
@@ -395,5 +409,103 @@ describe('threads', () => {
     await gateway._handleTimelineEventForTest(message('@zoe is it safe?', inThread), room);
 
     expect(app.mentions[0]).toMatchObject({ threadRootEventId: '$root', threadMessages: [] });
+  });
+});
+
+describe('mentions the app does not queue', () => {
+  const ask = (gateway: MatrixGateway, room: MatrixRoomLike, id: string, sender = ADA, root?: string) =>
+    gateway._handleTimelineEventForTest(
+      message('@zoe hi', root ? { 'm.relates_to': { rel_type: 'm.thread', event_id: root } } : {}, { id, sender }),
+      room,
+    );
+
+  it('replies with the reason of a refusal, once per thread', async () => {
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    app.mentionResult = { status: 'refused', reason: 'assistant_not_member', message: 'Add Aria to the workspace.' };
+
+    await ask(gateway, room, '$m1', ADA, '$root');
+    await ask(gateway, room, '$m2', ADA, '$root');
+
+    expect(postedInThread(client, '$root')).toEqual(['Add Aria to the workspace.']);
+  });
+
+  it('points at the Room Action when the thread has one', async () => {
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    app.mentionResult = { status: 'already_open', actionId: 'a1', actionUrl: 'https://app/actions/a1' };
+
+    await ask(gateway, room, '$m1', ADA, '$root');
+
+    expect(postedInThread(client, '$root')).toEqual([expect.stringContaining('(https://app/actions/a1)')]);
+  });
+
+  it('sends an unpaired sender to the pairing page once in the cooldown, counted with the DM reply', async () => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    app.mentionResult = { status: 'unpaired' };
+
+    await ask(gateway, room, '$m1', BO);
+    await ask(gateway, room, '$m2', BO);
+    expect(postedInThread(client, '$m1')).toEqual([expect.stringContaining('https://www.exponential.im/settings/assistant')]);
+
+    const dm = makeRoom([BOT, BO], { roomId: '!dm:syntro.fi' });
+    await gateway._handleTimelineEventForTest(message('hello?', {}, { id: '$dm', sender: BO }), dm);
+    expect(client.sendTextMessage).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(5 * 60_000 + 1);
+    await ask(gateway, room, '$m3', BO);
+    expect(sent(client, 'm.room.message')).toHaveLength(2);
+  });
+
+  it('takes one event once', async () => {
+    const room = makeRoom();
+    const gateway = await startGateway(makeClient(room));
+    await ask(gateway, room, '$m1');
+    await ask(gateway, room, '$m1');
+    expect(app.mentions).toHaveLength(1);
+  });
+
+  it('asks again when the app fails, and does not call its own Room Action an earlier question', async () => {
+    vi.useFakeTimers();
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    app.fail['POST room-mentions'] = 500;
+    const asked = ask(gateway, room, '$m1');
+    await vi.advanceTimersByTimeAsync(1_000);
+    app.fail = {};
+    app.mentionResult = { status: 'already_open', actionId: 'a1', actionUrl: 'https://app/actions/a1' };
+    await vi.advanceTimersByTimeAsync(1_000);
+    await asked;
+
+    expect(app.mentions).toHaveLength(1);
+    expect(postedInThread(client, '$m1')).toEqual([]);
+  });
+
+  it('says so in the thread when the app stays down', async () => {
+    vi.useFakeTimers();
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    app.fail['POST room-mentions'] = 503;
+    const asked = ask(gateway, room, '$m1');
+    await vi.advanceTimersByTimeAsync(12_000);
+    await asked;
+
+    expect(postedInThread(client, '$m1')).toEqual([expect.stringContaining('could not reach Exponential')]);
+  });
+
+  it('does not repeat a request the app calls wrong', async () => {
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    app.fail['POST room-mentions'] = 400;
+    await ask(gateway, room, '$m1');
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/room-mentions'))).toHaveLength(1);
   });
 });

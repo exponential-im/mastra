@@ -119,7 +119,6 @@ export interface MatrixClientLike {
     roomId: string,
     eventType: string,
     content: Record<string, unknown>,
-    txnId?: string,
   ): Promise<unknown>;
   sendTyping(roomId: string, isTyping: boolean, timeoutMs: number): Promise<unknown>;
   joinRoom(roomId: string): Promise<unknown>;
@@ -134,6 +133,16 @@ export interface MatrixClientLike {
     eventType: string | null,
     opts: { dir?: any; limit?: number },
   ): Promise<{ chunk: RawMatrixEvent[] }>;
+  /** The client-server API with the bot's token. Unlike `sendEvent`, it can repeat a transaction id. */
+  http: {
+    authedRequest(
+      method: any,
+      path: string,
+      query?: any,
+      body?: any,
+      opts?: { localTimeoutMs?: number },
+    ): Promise<unknown>;
+  };
 }
 
 /** An event as the client-server API returns it, outside the sync. */
@@ -277,7 +286,11 @@ export class MatrixGateway {
   private lastMappingRefreshAt = 0; // rate-limits miss-driven re-reads
   private mappingRefreshInFlight: Promise<boolean> | null = null;
   /** Mentions in linked team rooms, and the answers to them (app ADR-0094). */
-  readonly roomRelay = new MatrixRoomRelay(() => this.client, () => this.settleLinkedRooms());
+  readonly roomRelay = new MatrixRoomRelay(
+    () => this.client,
+    () => this.settleLinkedRooms(),
+    (mxid) => this.mayInstruct(mxid),
+  );
   /** Joined on an invite while the app could not say whether the room is linked. */
   private readonly undecidedRooms = new Set<string>();
 
@@ -642,15 +655,20 @@ export class MatrixGateway {
       return;
     }
 
-    const last = this.lastInstructedAt.get(sender) ?? 0;
-    if (Date.now() - last > INSTRUCTION_COOLDOWN_MS) {
-      this.lastInstructedAt.set(sender, Date.now());
+    if (this.mayInstruct(sender)) {
       await this.client.sendTextMessage(
         room.roomId,
         "You haven't connected your Exponential account yet.\n\nConnect here: https://www.exponential.im/settings/assistant\n\nOnce you have a pairing code, send it here.",
       );
       logger.info(`🔌 [${INSTANCE_ID}] Sent pairing instructions to unpaired ${sender} in ${room.roomId}`);
     }
+  }
+
+  /** Pairing instructions go out once per sender in the cooldown, in a DM and in a team room together. */
+  private mayInstruct(mxid: string): boolean {
+    if (Date.now() - (this.lastInstructedAt.get(mxid) ?? 0) <= INSTRUCTION_COOLDOWN_MS) return false;
+    this.lastInstructedAt.set(mxid, Date.now());
+    return true;
   }
 
   /**
