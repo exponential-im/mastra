@@ -14,6 +14,8 @@ import {
 } from '../utils/gateway-shared.js';
 import { markdownToMatrixHtml } from '../utils/matrix-format.js';
 import { captureException, captureAuthFailure } from '../utils/sentry.js';
+import { appBaseUrl, gatewaySecret } from './matrix-app.js';
+import { MatrixRoomRelay } from './matrix-room-relay.js';
 
 const logger = createLogger({
   name: 'MatrixGateway',
@@ -26,15 +28,6 @@ const INSTANCE_ID = `mx-gateway-${Date.now()}-${Math.random().toString(36).slice
 const GATEWAY_PORT = parseInt(process.env.MATRIX_GATEWAY_PORT || '4114', 10);
 const PAIRING_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const INSTRUCTION_COOLDOWN_MS = 5 * 60 * 1000; // don't spam unpaired senders
-
-// Token refresh configuration — read at call time (not module load) so env
-// set after import (tests, late dotenv) is honored.
-function appBaseUrl(): string {
-  return process.env.TODO_APP_BASE_URL || 'http://localhost:3000';
-}
-function gatewaySecret(): string | undefined {
-  return process.env.GATEWAY_SECRET || process.env.WHATSAPP_GATEWAY_SECRET;
-}
 
 const MXID_PATTERN = /^@[^:\s]+:\S+$/;
 const PAIRING_CODE_PATTERN = /^[0-9A-F]{6}$/;
@@ -87,6 +80,7 @@ export interface MatrixRoomLike {
   getJoinedMembers(): MatrixRoomMemberLike[];
   getMyMembership(): string | null;
   getInvitedAndJoinedMemberCount?(): number;
+  getMember?(userId: string): { rawDisplayName?: string } | null;
   currentState?: {
     getStateEvents(eventType: string, stateKey: string): unknown;
   };
@@ -99,12 +93,13 @@ export interface MatrixMembershipLike {
 }
 
 export interface MatrixEventLike {
+  getId(): string | undefined;
   getType(): string;
   getSender(): string | undefined;
   getContent(): Record<string, unknown>;
   getRoomId(): string | undefined;
-  /** origin_server_ts — used to discard initial-sync replays (see REPLAY_GRACE_MS). */
-  getTs(): number;
+  /** origin_server_ts — used to discard initial-sync replays (see REPLAY_GRACE_MS). Absent on an invite. */
+  getTs(): number | undefined;
 }
 
 export interface MatrixClientLike {
@@ -128,6 +123,37 @@ export interface MatrixClientLike {
   sendTyping(roomId: string, isTyping: boolean, timeoutMs: number): Promise<unknown>;
   joinRoom(roomId: string): Promise<unknown>;
   leave(roomId: string): Promise<unknown>;
+  /** The room's member events, read from the homeserver. */
+  members(roomId: string): Promise<{ chunk: RawMatrixEvent[] }>;
+  /** One event as the homeserver stores it. */
+  fetchRoomEvent(roomId: string, eventId: string): Promise<RawMatrixEvent>;
+  /** Events that relate to one event; newest first. */
+  fetchRelations(
+    roomId: string,
+    eventId: string,
+    relationType: string | null,
+    eventType: string | null,
+    opts: { dir?: any; limit?: number },
+  ): Promise<{ chunk: RawMatrixEvent[] }>;
+  /** The client-server API with the bot's token. Unlike `sendEvent`, it can repeat a transaction id. */
+  http: {
+    authedRequest(
+      method: any,
+      path: string,
+      query?: any,
+      body?: any,
+      opts?: { localTimeoutMs?: number },
+    ): Promise<unknown>;
+  };
+}
+
+/** An event as the client-server API returns it, outside the sync. */
+export interface RawMatrixEvent {
+  event_id?: string;
+  sender?: string;
+  type?: string;
+  origin_server_ts?: number;
+  content?: Record<string, unknown>;
 }
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -257,10 +283,20 @@ export class MatrixGateway {
   private pairingCleanupInterval: ReturnType<typeof setInterval> | null = null;
   private started = false;
   private syncStartedAt = 0; // ts of startClient(); 0 = never synced (tests drive the class directly)
+  private initialSyncDone = false;
   private replaysSkipped = 0;
   private mappingsLoadedAt = 0; // last successful read from the app; 0 = never
   private lastMappingRefreshAt = 0; // rate-limits miss-driven re-reads
   private mappingRefreshInFlight: Promise<boolean> | null = null;
+  /** Mentions in linked team rooms, and the answers to them (app ADR-0094). */
+  readonly roomRelay = new MatrixRoomRelay(
+    () => this.client,
+    () => this.settleLinkedRooms(),
+    (mxid) => this.mayInstruct(mxid),
+    (room) => this.classifyRoom(room) === 'linked',
+  );
+  /** Joined on an invite while the app could not say whether the room is linked. */
+  private readonly undecidedRooms = new Set<string>();
 
   constructor(
     private readonly injectedClient: MatrixClientLike | null = null,
@@ -291,6 +327,7 @@ export class MatrixGateway {
     }
 
     await this.loadMappingsWithRetry();
+    await this.roomRelay.refreshLinkedRooms(); // a failed read is retried by the relay's loop
 
     try {
       if (this.injectedClient) {
@@ -323,6 +360,7 @@ export class MatrixGateway {
 
     this.client.on('sync', (state: string) => {
       if (state === 'PREPARED') {
+        this.initialSyncDone = true;
         try {
           this.rebuildCanonicalRooms();
         } catch (error) {
@@ -332,6 +370,8 @@ export class MatrixGateway {
           logger.error(`❌ [${INSTANCE_ID}] Invite reconciliation failed:`, error);
           captureException(error, { operation: 'matrixGateway.reconcileInvites' });
         });
+        // Only now: before the first sync the client knows none of its rooms.
+        this.roomRelay.start();
       } else if (state === 'ERROR') {
         // startClient retries transient sync errors itself; just log.
         logger.warn(`⚠️ [${INSTANCE_ID}] Sync error state (client will retry)`);
@@ -532,6 +572,7 @@ export class MatrixGateway {
       if (room.getMyMembership() !== 'join') continue;
       const members = room.getJoinedMembers();
       if (members.length !== 2) continue;
+      if (this.roomRelay.isLinked(room.roomId)) continue; // a small team room, not a DM
       const other = members.find((m) => m.userId !== botUserId);
       if (!other) continue;
       const mapping = this.mappings.get(other.userId);
@@ -553,6 +594,11 @@ export class MatrixGateway {
     if (!sender || sender === this.client.getUserId()) return;
 
     if (this.isInitialSyncReplay(event)) return;
+
+    if (this.classifyRoom(room) === 'linked') {
+      await this.roomRelay.handleRoomMessage(event, room);
+      return;
+    }
 
     const content = event.getContent();
     const senderMapping = this.mappings.get(sender);
@@ -614,15 +660,20 @@ export class MatrixGateway {
       return;
     }
 
-    const last = this.lastInstructedAt.get(sender) ?? 0;
-    if (Date.now() - last > INSTRUCTION_COOLDOWN_MS) {
-      this.lastInstructedAt.set(sender, Date.now());
+    if (this.mayInstruct(sender)) {
       await this.client.sendTextMessage(
         room.roomId,
         "You haven't connected your Exponential account yet.\n\nConnect here: https://www.exponential.im/settings/assistant\n\nOnce you have a pairing code, send it here.",
       );
       logger.info(`🔌 [${INSTANCE_ID}] Sent pairing instructions to unpaired ${sender} in ${room.roomId}`);
     }
+  }
+
+  /** Pairing instructions go out once per sender in the cooldown, in a DM and in a team room together. */
+  private mayInstruct(mxid: string): boolean {
+    if (Date.now() - (this.lastInstructedAt.get(mxid) ?? 0) <= INSTRUCTION_COOLDOWN_MS) return false;
+    this.lastInstructedAt.set(mxid, Date.now());
+    return true;
   }
 
   /**
@@ -632,7 +683,11 @@ export class MatrixGateway {
    */
   private isInitialSyncReplay(event: MatrixEventLike): boolean {
     if (!this.syncStartedAt) return false; // never synced (tests) → nothing to replay
-    if (event.getTs() >= this.syncStartedAt - REPLAY_GRACE_MS) return false;
+    const sentAt = event.getTs();
+    // The invite to a room we are not in yet comes without a timestamp. During
+    // the initial sync reconcilePendingInvites() handles it; after, it is new.
+    if (sentAt === undefined) return !this.initialSyncDone;
+    if (sentAt >= this.syncStartedAt - REPLAY_GRACE_MS) return false;
     if (this.replaysSkipped++ === 0) {
       logger.info(`⏭️ [${INSTANCE_ID}] Ignoring pre-boot timeline events replayed by the initial sync`);
     }
@@ -898,13 +953,23 @@ export class MatrixGateway {
     return room.getInvitedAndJoinedMemberCount?.() ?? room.getJoinedMembers().length;
   }
 
+  /** Joined and invited members, as the homeserver has them. */
+  private async fetchMemberCount(roomId: string): Promise<number> {
+    const { chunk } = await this.client!.members(roomId);
+    return chunk.filter((event) => ['join', 'invite'].includes(String(event.content?.membership))).length;
+  }
+
   /**
    * The one place that decides whether a room is somewhere the bot operates.
    * Both the invite guardrail and the timeline handler consult it, so the
-   * DM-only rule cannot drift between "rooms we stay in" and "rooms we talk in".
+   * rule cannot drift between "rooms we stay in" and "rooms we talk in".
+   *
+   * Encryption comes first: a link does not make a room readable. A `linked`
+   * room has an Assistant link in the app (app ADR-0094, amending ADR-0043).
    */
-  private classifyRoom(room: MatrixRoomLike): 'dm' | 'encrypted' | 'multi-user' {
+  private classifyRoom(room: MatrixRoomLike): 'dm' | 'encrypted' | 'linked' | 'multi-user' {
     if (this.isRoomEncrypted(room)) return 'encrypted';
+    if (this.roomRelay.isLinked(room.roomId)) return 'linked';
     if (this.roomMemberCount(room) > 2) return 'multi-user';
     return 'dm';
   }
@@ -933,6 +998,10 @@ export class MatrixGateway {
       const room = this.client.getRoom(member.roomId);
       if (!room) return;
       if (room.getMyMembership() !== 'join') return; // already gone (or a replayed join)
+      if (this.classifyRoom(room) === 'linked') {
+        mapping.roomId = null; // it is a team room now; the owner pairs again for a DM
+        return;
+      }
       if (this.roomMemberCount(room) > 2) {
         await this.client.sendTextMessage(
           member.roomId,
@@ -956,10 +1025,31 @@ export class MatrixGateway {
     if (this.client.getRoom(roomId)?.getMyMembership() === 'join') return;
 
     await this.client.joinRoom(roomId);
-    const room = this.client.getRoom(roomId);
-    if (!room) return;
+    await this.settleRoom(roomId);
+  }
 
-    const verdict = this.classifyRoom(room);
+  /** Stay in a room we have just joined, or say why not and leave. */
+  private async settleRoom(roomId: string): Promise<void> {
+    const room = this.client?.getRoom(roomId);
+    if (!this.client || !room) return;
+
+    let verdict = this.classifyRoom(room);
+
+    if (verdict === 'dm' || verdict === 'multi-user') {
+      // The link may be seconds old: people link a room, then invite the bot.
+      const linksRead = await this.roomRelay.refreshLinkedRooms();
+      verdict = this.classifyRoom(room);
+      // Until the next sync the SDK knows only the inviter and us, so every
+      // room looks like a DM here. Ask the homeserver who is in it.
+      if (verdict === 'dm' && (await this.fetchMemberCount(roomId)) > 2) verdict = 'multi-user';
+      if (verdict === 'multi-user' && !linksRead) {
+        // The app did not answer, so "this room is not linked" is not something
+        // we know. Wait, in silence, for the next read that succeeds.
+        this.undecidedRooms.add(roomId);
+        logger.warn(`⚠️ [${INSTANCE_ID}] Linked rooms unavailable — deciding on ${roomId} later`);
+        return;
+      }
+    }
 
     if (verdict === 'encrypted') {
       // Best-effort only: matrix-js-sdk REFUSES to send any event into an
@@ -984,7 +1074,35 @@ export class MatrixGateway {
       await this.client.leave(roomId);
       logger.info(`🚪 [${INSTANCE_ID}] Declined multi-user room ${roomId}`);
     }
-    // 2-member unencrypted room: stay — the timeline handler takes it from here.
+    // Linked room or 2-member unencrypted room: stay — the timeline handler takes it from here.
+  }
+
+  /**
+   * After each successful read of the linked rooms: decide on the rooms that
+   * waited for it, and leave a linked room that is encrypted (linked while
+   * encrypted, or encrypted since).
+   */
+  private async settleLinkedRooms(): Promise<void> {
+    // A two-member team room looks like a DM until its link is known.
+    const taken = [...this.mappings.values()].filter((m) => m.roomId && this.roomRelay.isLinked(m.roomId));
+    for (const mapping of taken) mapping.roomId = null;
+    if (taken.length > 0) this.rebuildCanonicalRooms();
+
+    const waiting = [...this.undecidedRooms];
+    this.undecidedRooms.clear();
+    const encrypted = (this.client?.getRooms() ?? []).filter(
+      (room) => room.getMyMembership() === 'join' && this.roomRelay.isLinked(room.roomId) && this.isRoomEncrypted(room),
+    );
+    for (const roomId of new Set([...waiting, ...encrypted.map((room) => room.roomId)])) {
+      try {
+        await this.settleRoom(roomId);
+      } catch (error) {
+        logger.error(`❌ [${INSTANCE_ID}] Could not settle room ${roomId}:`, error);
+        captureException(error, { operation: 'matrixGateway.settleRoom' });
+        // Try again after the next read of the linked rooms, or the room stays undecided for good.
+        if (waiting.includes(roomId)) this.undecidedRooms.add(roomId);
+      }
+    }
   }
 
   /**
@@ -1403,6 +1521,11 @@ export class MatrixGateway {
     await this.handleTimelineEvent(event, room);
   }
 
+  /** Test hook: the initial sync is over, as after the first PREPARED. */
+  _finishInitialSyncForTest(): void {
+    this.initialSyncDone = true;
+  }
+
   /** Test-only: pretend the initial sync started at `ts` so replays can be exercised. */
   _setSyncStartedAtForTest(ts: number): void {
     this.syncStartedAt = ts;
@@ -1437,6 +1560,7 @@ export class MatrixGateway {
     if (this.pairingCleanupInterval) {
       clearInterval(this.pairingCleanupInterval);
     }
+    this.roomRelay.stop();
 
     if (this.client) {
       try {

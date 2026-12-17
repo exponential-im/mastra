@@ -31,12 +31,17 @@ function makeFakeClient(overrides: Partial<MatrixClientLike> = {}): MatrixClient
     sendTyping: vi.fn(async () => ({})),
     joinRoom: vi.fn(async () => ({})),
     leave: vi.fn(async () => ({})),
+    http: { authedRequest: vi.fn(async () => ({})) },
+    members: vi.fn(async () => ({ chunk: [] })),
+    fetchRoomEvent: vi.fn(async () => ({})),
+    fetchRelations: vi.fn(async () => ({ chunk: [] })),
     ...overrides,
   };
 }
 
 function makeEvent(sender: string, body: string, msgtype = 'm.text', ts = Date.now()): MatrixEventLike {
   return {
+    getId: () => `$${sender}-${ts}`,
     getType: () => 'm.room.message',
     getSender: () => sender,
     getContent: () => ({ msgtype, body }),
@@ -75,7 +80,7 @@ let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   process.env.AUTH_SECRET = 'test-secret';
   process.env.GATEWAY_SECRET = 'test-gateway-secret';
-  fetchMock = vi.fn(async () => okJson({ mapping: {} }));
+  fetchMock = vi.fn(async () => okJson({ mapping: {}, rooms: [], rows: [] }));
   vi.stubGlobal('fetch', fetchMock);
 });
 
@@ -531,6 +536,7 @@ describe('paired DM agent chat', () => {
 
     await gateway._handleTimelineEventForTest(
       {
+        getId: () => '$media',
         getType: () => 'm.room.message',
         getSender: () => USER_MXID,
         getContent: () => ({ msgtype: 'm.image', url: 'mxc://x' }),
