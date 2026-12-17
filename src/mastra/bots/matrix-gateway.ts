@@ -1099,6 +1099,8 @@ export class MatrixGateway {
       } catch (error) {
         logger.error(`❌ [${INSTANCE_ID}] Could not settle room ${roomId}:`, error);
         captureException(error, { operation: 'matrixGateway.settleRoom' });
+        // Try again after the next read of the linked rooms, or the room stays undecided for good.
+        if (waiting.includes(roomId)) this.undecidedRooms.add(roomId);
       }
     }
   }
