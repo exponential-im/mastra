@@ -69,6 +69,9 @@ function makeClient(room: MatrixRoomLike, overrides: Partial<MatrixClientLike> =
     sendTyping: vi.fn(async () => ({})),
     joinRoom: vi.fn(async () => ({})),
     leave: vi.fn(async () => ({})),
+    members: vi.fn(async (): Promise<{ chunk: RawMatrixEvent[] }> => ({
+      chunk: room.getJoinedMembers().map(({ userId }) => ({ sender: userId, content: { membership: 'join' } })),
+    })),
     http: { authedRequest: vi.fn(async (..._args: any[]): Promise<unknown> => ({})) },
     fetchRoomEvent: vi.fn(async (): Promise<RawMatrixEvent> => ({})),
     fetchRelations: vi.fn(async (): Promise<{ chunk: RawMatrixEvent[] }> => ({ chunk: [] })),
@@ -255,6 +258,36 @@ describe('which rooms the bot stays in', () => {
 
     expect(client.sendTextMessage).toHaveBeenCalledWith(TEAM, expect.stringContaining('direct messages'));
     expect(client.leave).toHaveBeenCalledWith(TEAM);
+  });
+
+  it('counts the members at the homeserver: right after a join the SDK knows only two', async () => {
+    app.rooms = [];
+    const client = makeClient(makeRoom([ADA, BOT], { membership: 'invite' }), {
+      members: vi.fn(async () => ({
+        chunk: [
+          { content: { membership: 'join' } },
+          { content: { membership: 'join' } },
+          { content: { membership: 'invite' } },
+        ],
+      })),
+    });
+    const gateway = await startGateway(client);
+    await gateway._handleMembershipForTest(invite);
+    expect(client.leave).toHaveBeenCalledWith(TEAM);
+  });
+
+  it('takes an invite that comes while the gateway runs: it has no timestamp', async () => {
+    const client = makeClient(makeRoom(undefined, { membership: 'invite' }));
+    const gateway = new MatrixGateway(client);
+    gateway._setSyncStartedAtForTest(Date.now());
+    const stripped = { ...message(''), getType: () => 'm.room.member', getTs: () => undefined };
+
+    await gateway._handleMembershipForTest(invite, stripped);
+    expect(client.joinRoom).not.toHaveBeenCalled(); // the initial sync: reconciled after it
+
+    gateway._finishInitialSyncForTest();
+    await gateway._handleMembershipForTest(invite, stripped);
+    expect(client.joinRoom).toHaveBeenCalledWith(TEAM);
   });
 
   it.each([{ linked: true }, { linked: false }])('leaves an encrypted room (linked: $linked)', async ({ linked }) => {
@@ -507,5 +540,152 @@ describe('mentions the app does not queue', () => {
     app.fail['POST room-mentions'] = 400;
     await ask(gateway, room, '$m1');
     expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/room-mentions'))).toHaveLength(1);
+  });
+});
+
+describe('what a run shows in the room', () => {
+  /** A homeserver that keeps the bot's reactions, so they can be read and taken off again. */
+  function makeReactingClient(room: MatrixRoomLike, earlier: RawMatrixEvent[] = []) {
+    const reactions = [...earlier];
+    const client = makeClient(room, {
+      fetchRelations: vi.fn(async () => ({ chunk: [...reactions] })),
+      http: {
+        authedRequest: vi.fn(async (_method: string, path: string, _query: unknown, content: any) => {
+          const [, , , action, target] = path.split('/').map(decodeURIComponent);
+          if (action === 'redact') reactions.splice(reactions.findIndex((r) => r.event_id === target), 1);
+          if (target === 'm.reaction') reactions.push(reaction(`$r${reactions.length}`, BOT, content['m.relates_to'].key));
+          return {};
+        }),
+      },
+    });
+    return { client, shown: () => reactions.filter((r) => r.sender === BOT).map((r) => (r.content as any)['m.relates_to'].key) };
+  }
+  const reaction = (id: string, sender: string, key: string): RawMatrixEvent => ({
+    event_id: id,
+    sender,
+    content: { 'm.relates_to': { rel_type: 'm.annotation', event_id: '$mention', key } },
+  });
+
+  it('shows ⏳ while queued, 👀 once claimed, and neither when the answer is there', async () => {
+    const { client, shown } = makeReactingClient(makeRoom(), [reaction('$ada', ADA, '👀'), reaction('$plus', BOT, '👍')]);
+    const gateway = await startGateway(client);
+
+    app.rows = [row('queued', null)];
+    await gateway.roomRelay.tick();
+    expect(shown()).toEqual(['👍', '⏳']);
+
+    app.rows = [row('not_claimed', "Ada's Exponential app is not open.")];
+    await gateway.roomRelay.tick();
+    expect(shown()).toEqual(['👍', '⏳']);
+
+    app.rows = [row('claimed', null)];
+    await gateway.roomRelay.tick();
+    expect(shown()).toEqual(['👍', '👀']);
+
+    app.rows = [row('waiting_on_owner', 'Aria asks: which budget?')];
+    await gateway.roomRelay.tick();
+    expect(shown()).toEqual(['👍', '👀']);
+
+    app.rows = [row('succeeded', 'Aria: done')];
+    await gateway.roomRelay.tick();
+    expect(shown()).toEqual(['👍']);
+
+    expect(postedInThread(client, '$root')).toEqual([
+      "Ada's Exponential app is not open.",
+      'Aria asks: which budget?',
+      'Aria: done',
+    ]);
+    expect(app.rows).toEqual([]);
+  });
+
+  it.each(['failed', 'timed_out'])('posts one message when a run ends as %s', async (kind) => {
+    const { client, shown } = makeReactingClient(makeRoom(), [reaction('$eyes', BOT, '👀')]);
+    const gateway = await startGateway(client);
+    app.rows = [row(kind, 'Aria could not finish')];
+    await gateway.roomRelay.tick();
+    expect(postedInThread(client, '$root')).toEqual(['Aria could not finish']);
+    expect(shown()).toEqual([]);
+  });
+
+  it('takes the reaction off, and posts nothing, when a run is cancelled', async () => {
+    const { client, shown } = makeReactingClient(makeRoom(), [reaction('$wait', BOT, '⏳')]);
+    const gateway = await startGateway(client);
+    app.rows = [row('cancelled', null)];
+    await gateway.roomRelay.tick();
+    expect(shown()).toEqual([]);
+    expect(postedInThread(client, '$root')).toEqual([]);
+  });
+
+  it('puts the reaction the app returns for a mention on that mention', async () => {
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    app.mentionResult = { status: 'commented', reaction: '⏳' };
+    await gateway._handleTimelineEventForTest(message('@zoe and this?'), room);
+    expect(sent(client, 'm.reaction').map(({ content }) => content['m.relates_to'])).toEqual([
+      { rel_type: 'm.annotation', event_id: '$mention', key: '⏳' },
+    ]);
+    expect(postedInThread(client, '$mention')).toEqual([]);
+  });
+
+  it('tries a failed post again with the same transaction id, in order, without holding up other runs', async () => {
+    const client = makeClient(makeRoom());
+    const gateway = await startGateway(client);
+    vi.mocked(client.http.authedRequest).mockRejectedValueOnce(new Error('connection lost'));
+    app.rows = [row('waiting_on_owner', 'first'), row('succeeded', 'second'), row('failed', 'other run', { runId: 'run-2' })];
+
+    await gateway.roomRelay.tick();
+    expect(app.acknowledged).toEqual(['row-failed']);
+    await gateway.roomRelay.tick();
+
+    expect(app.acknowledged).toEqual(['row-failed', 'row-waiting_on_owner', 'row-succeeded']);
+    expect(sent(client, 'm.room.message').map(({ txnId }) => txnId)).toEqual([
+      'outbox-row-waiting_on_owner',
+      'outbox-row-failed',
+      'outbox-row-waiting_on_owner',
+      'outbox-row-succeeded',
+    ]);
+  });
+
+  it('gives up on a row that the homeserver refuses for good', async () => {
+    const client = makeClient(makeRoom());
+    const gateway = await startGateway(client);
+    vi.mocked(client.http.authedRequest).mockRejectedValueOnce(Object.assign(new Error('M_FORBIDDEN'), { httpStatus: 403 }));
+    app.rows = [row('succeeded', 'hi')];
+    await gateway.roomRelay.tick();
+    expect(app.rows).toEqual([]);
+  });
+
+  it.each([
+    ['whose link was turned off', () => { app.rooms = []; }, {}],
+    ['that is encrypted', () => undefined, { encrypted: true }],
+    ['the bot has left', () => undefined, { membership: 'leave' }],
+  ])('posts nothing in a room %s', async (_name, change, options) => {
+    change();
+    const client = makeClient(makeRoom(undefined, options));
+    const gateway = await startGateway(client);
+    app.rows = [row('succeeded', 'a private answer')];
+    await gateway.roomRelay.tick();
+    expect(client.http.authedRequest).not.toHaveBeenCalled();
+    expect(app.rows).toEqual([]);
+  });
+
+  it('leaves the rows in the app while the linked rooms cannot be read', async () => {
+    app.fail['GET assistant-rooms'] = 503;
+    const client = makeClient(makeRoom());
+    const gateway = new MatrixGateway(client);
+    app.rows = [row('succeeded', 'hi')];
+    await expect(gateway.roomRelay.tick()).rejects.toThrow();
+    expect(app.rows).toHaveLength(1);
+  });
+
+  it('cuts an answer that is too long for one Matrix event', async () => {
+    const client = makeClient(makeRoom());
+    const gateway = await startGateway(client);
+    app.rows = [row('succeeded', 'é'.repeat(50_000))];
+    await gateway.roomRelay.tick();
+    const [{ content }] = sent(client, 'm.room.message');
+    expect(Buffer.byteLength(JSON.stringify(content))).toBeLessThan(60_001);
+    expect(content.body).toContain('The rest is in Exponential');
   });
 });

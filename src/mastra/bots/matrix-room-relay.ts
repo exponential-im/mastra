@@ -24,6 +24,7 @@ const MENTION_TIMEOUT_MS = 30_000; // a first mention may create the sender's As
 const MENTION_RETRY_DELAYS_MS = [2_000, 10_000];
 const MATRIX_TIMEOUT_MS = 15_000;
 const REMEMBERED = 1_000; // events and replies kept in memory to not act on one twice
+const MAX_EVENT_BYTES = 60_000;
 const MAX_BODY_CHARS = 20_000; // the app's limit for one message
 const MAX_NAME_CHARS = 200;
 const THREAD_MESSAGES = 100; // the app keeps the newest 8,000 characters, and takes 200 messages at most
@@ -63,7 +64,15 @@ export interface MentionResult {
   message?: string;
   /** `already_open`: the thread's Room Action. */
   actionUrl?: string;
+  /** A reaction to put on the mention, with any status (the app's V2: ⏳ while a run works). */
+  reaction?: string | null;
 }
+
+/** The reaction that shows a change of a run. The other kinds are messages. */
+const REACTIONS: Record<string, string | undefined> = { queued: '⏳', claimed: '👀' };
+const STATUS_REACTIONS = new Set(['⏳', '👀']);
+/** The run is over: the mention shows no status any more. */
+const FINAL_KINDS = new Set(['succeeded', 'failed', 'timed_out', 'cancelled']);
 
 const PAIRING_REPLY =
   "You haven't connected your Exponential account yet, so I can't take your question.\n\n" +
@@ -90,6 +99,8 @@ export class MatrixRoomRelay {
     private readonly onLinkedRooms: () => Promise<void>,
     /** True when this sender may get pairing instructions now (shared cooldown with the DM reply). */
     private readonly mayInstruct: (mxid: string) => boolean,
+    /** The room rule: linked, and not encrypted. */
+    private readonly mayPostIn: (room: MatrixRoomLike) => boolean,
   ) {}
 
   // ─── Linked rooms ───────────────────────────────────────────────────────
@@ -160,6 +171,7 @@ export class MatrixRoomRelay {
       return;
     }
     logger.info(`📨 Mention ${eventId} in ${place.roomId}: ${result.status}`);
+    if (result.reaction) await this.react(place, result.reaction);
     await this.answerMention(place, sender, result);
   }
 
@@ -246,12 +258,17 @@ export class MatrixRoomRelay {
   start(): void {
     if (this.running) return;
     this.running = true;
+    let failing = false;
     const loop = async () => {
       const startedAt = Date.now();
       try {
         await this.tick();
+        if (failing) logger.info('✅ The Room outbox is read again');
+        failing = false;
       } catch (error) {
-        logger.error('❌ Room outbox read failed:', error);
+        // Once per outage: the loop comes back every 5 seconds.
+        if (!failing) logger.error('❌ The Room outbox cannot be read:', error);
+        failing = true;
       }
       if (!this.running) return;
       const pause = Math.max(OUTBOX_MIN_PAUSE_MS, OUTBOX_INTERVAL_MS - (Date.now() - startedAt));
@@ -266,16 +283,35 @@ export class MatrixRoomRelay {
     this.timer = null;
   }
 
-  /** One pass: refresh the linked rooms when due, then post and acknowledge each waiting row. */
+  /** One pass: read the linked rooms when due, then post and acknowledge each waiting row. */
   async tick(): Promise<void> {
     if (Date.now() - this.linkedRoomsReadAt >= LINKED_ROOMS_MAX_AGE_MS) {
-      if (await this.refreshLinkedRooms()) await this.onLinkedRooms();
+      // Without the list we do not know where we may speak. The rows wait in the app.
+      if (!(await this.refreshLinkedRooms())) throw new Error('the linked rooms could not be read');
+      await this.onLinkedRooms();
     }
 
     const { rows } = await appRequest<{ rows?: OutboxRow[] }>('/api/matrix-gateway/room-outbox');
+    // A row for a room we do not know as linked is dropped, so be sure first.
+    if (rows?.some((row) => !this.isLinked(row.roomId)) && !(await this.refreshLinkedRooms())) {
+      throw new Error('the linked rooms could not be read');
+    }
+    const blockedRuns = new Set<string>(); // a run's rows are posted in order
     for (const row of rows ?? []) {
+      if (blockedRuns.has(row.runId)) continue;
       if (!this.postedRows.has(row.id)) {
-        await this.deliver(row);
+        try {
+          await this.deliver(row);
+        } catch (error) {
+          if (!isRefusedByMatrix(error)) {
+            logger.warn(`⚠️ Outbox row ${row.id} (${row.kind}) was not posted, trying again:`, error);
+            blockedRuns.add(row.runId);
+            continue;
+          }
+          // It would be refused every time, and hold up the rows behind it.
+          logger.error(`❌ Outbox row ${row.id} (${row.kind}) was refused by the homeserver:`, error);
+          captureException(error, { operation: 'matrixRoomRelay.deliver' });
+        }
         this.postedRows.add(row.id);
       }
       await appRequest('/api/matrix-gateway/room-outbox', { body: { ids: [row.id] } });
@@ -283,38 +319,66 @@ export class MatrixRoomRelay {
     }
   }
 
+  /** Show one change of a run: its message in the thread, and the reaction on the mention. */
   private async deliver(row: OutboxRow): Promise<void> {
+    const room = this.getClient()?.getRoom(row.roomId);
+    if (!room || room.getMyMembership() !== 'join' || !this.mayPostIn(room)) {
+      logger.info(`🔇 Outbox row ${row.id} (${row.kind}) not posted: ${row.roomId} is not a linked room we are in`);
+      return;
+    }
     // The transaction id is the row's: when the gateway stops between the post
     // and its acknowledgement, the homeserver drops the second post.
     if (row.body) await this.postInThread(row, row.body, `outbox-${row.id}`);
+
+    const reaction = REACTIONS[row.kind];
+    if (reaction) await this.react(row, reaction);
+    if (reaction || FINAL_KINDS.has(row.kind)) await this.clearReactions(row, reaction);
+  }
+
+  /** React to the mention. The transaction id makes a repeat harmless. */
+  private async react(place: RelayPlace, key: string): Promise<void> {
+    await this.sendEvent(
+      place.roomId,
+      'm.reaction',
+      { 'm.relates_to': { rel_type: 'm.annotation', event_id: place.mentionEventId, key } },
+      `react-${place.mentionEventId}-${key}`,
+    );
+  }
+
+  /**
+   * Take the bot's other status reactions off the mention. Read from the
+   * homeserver, so it also finds those of an earlier gateway process. Best
+   * effort: a reaction left behind must not hold up the answer.
+   */
+  private async clearReactions(place: RelayPlace, keep?: string): Promise<void> {
+    const client = this.getClient();
+    if (!client) return;
+    try {
+      const { chunk } = await client.fetchRelations(place.roomId, place.mentionEventId, 'm.annotation', 'm.reaction', {
+        dir: 'b',
+        limit: 100,
+      });
+      for (const event of chunk) {
+        const key = (event.content?.['m.relates_to'] as { key?: string } | undefined)?.key;
+        if (!event.event_id || event.sender !== client.getUserId()) continue;
+        if (!key || key === keep || !STATUS_REACTIONS.has(key)) continue;
+        await this.put(['rooms', place.roomId, 'redact', event.event_id, `clear-${event.event_id}`], {});
+      }
+    } catch (error) {
+      logger.warn(`⚠️ Could not clear the reactions on ${place.mentionEventId}:`, error);
+    }
   }
 
   /** The only way the relay speaks: in the thread of the mention. */
   private async postInThread(place: RelayPlace, markdown: string, txnId: string): Promise<void> {
-    let html: string | null = null;
-    try {
-      html = markdownToMatrixHtml(markdown);
-    } catch (error) {
-      captureException(error, { operation: 'matrixRoomRelay.render' }); // plain text still goes out
+    let text = markdown;
+    let content = threadMessageContent(place, text);
+    // Matrix refuses an event over 64 KB, and the text is in it twice.
+    while (Buffer.byteLength(JSON.stringify(content)) > MAX_EVENT_BYTES) {
+      text = text.slice(0, Math.floor(text.length * 0.8)).replace(/[\uD800-\uDBFF]$/, ''); // not half an emoji
+      content = threadMessageContent(place, `${text}…\n\n_The rest is in Exponential: this message is too long for Matrix._`);
     }
-    await this.sendEvent(
-      place.roomId,
-      'm.room.message',
-      {
-        msgtype: 'm.text',
-        body: markdown,
-        ...(html ? { format: 'org.matrix.custom.html', formatted_body: html } : {}),
-        // An answer that contains "@room" or a user id must not ping anyone.
-        'm.mentions': {},
-        'm.relates_to': {
-          rel_type: 'm.thread',
-          event_id: place.threadRootEventId,
-          is_falling_back: true,
-          'm.in_reply_to': { event_id: place.mentionEventId },
-        },
-      },
-      txnId,
-    );
+    await this.sendEvent(place.roomId, 'm.room.message', content, txnId);
   }
 
   /**
@@ -340,6 +404,38 @@ export class MatrixRoomRelay {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+function threadMessageContent(place: RelayPlace, markdown: string): Record<string, unknown> {
+  let html: string | null = null;
+  try {
+    html = markdownToMatrixHtml(markdown);
+  } catch (error) {
+    captureException(error, { operation: 'matrixRoomRelay.render' }); // plain text still goes out
+  }
+  return {
+    msgtype: 'm.text',
+    body: markdown,
+    ...(html ? { format: 'org.matrix.custom.html', formatted_body: html } : {}),
+    // An answer that contains "@room" or a user id must not ping anyone.
+    'm.mentions': {},
+    'm.relates_to': {
+      rel_type: 'm.thread',
+      event_id: place.threadRootEventId,
+      is_falling_back: true,
+      'm.in_reply_to': { event_id: place.mentionEventId },
+    },
+  };
+}
+
+/**
+ * True when the homeserver refused a request for good (the bot may not write
+ * there, the event is not valid). A rate limit, a rejected token, a server
+ * error or a lost connection can pass, so those are tried again.
+ */
+function isRefusedByMatrix(error: unknown): boolean {
+  const status = (error as { httpStatus?: unknown } | null)?.httpStatus;
+  return typeof status === 'number' && status >= 400 && status < 500 && ![401, 408, 429].includes(status);
+}
 
 /** Add a value to a set that keeps its newest entries. False when it was there. */
 function addNew(set: Set<string>, value: string): boolean {

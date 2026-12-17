@@ -32,6 +32,7 @@ function makeFakeClient(overrides: Partial<MatrixClientLike> = {}): MatrixClient
     joinRoom: vi.fn(async () => ({})),
     leave: vi.fn(async () => ({})),
     http: { authedRequest: vi.fn(async () => ({})) },
+    members: vi.fn(async () => ({ chunk: [] })),
     fetchRoomEvent: vi.fn(async () => ({})),
     fetchRelations: vi.fn(async () => ({ chunk: [] })),
     ...overrides,
