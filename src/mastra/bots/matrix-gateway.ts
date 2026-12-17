@@ -124,6 +124,25 @@ export interface MatrixClientLike {
   sendTyping(roomId: string, isTyping: boolean, timeoutMs: number): Promise<unknown>;
   joinRoom(roomId: string): Promise<unknown>;
   leave(roomId: string): Promise<unknown>;
+  /** One event as the homeserver stores it. */
+  fetchRoomEvent(roomId: string, eventId: string): Promise<RawMatrixEvent>;
+  /** Events that relate to one event; newest first. */
+  fetchRelations(
+    roomId: string,
+    eventId: string,
+    relationType: string | null,
+    eventType: string | null,
+    opts: { dir?: any; limit?: number },
+  ): Promise<{ chunk: RawMatrixEvent[] }>;
+}
+
+/** An event as the client-server API returns it, outside the sync. */
+export interface RawMatrixEvent {
+  event_id?: string;
+  sender?: string;
+  type?: string;
+  origin_server_ts?: number;
+  content?: Record<string, unknown>;
 }
 
 // ─── Types ──────────────────────────────────────────────────────────────────

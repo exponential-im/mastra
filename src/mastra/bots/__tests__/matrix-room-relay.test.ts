@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { MatrixGateway, type MatrixClientLike, type MatrixEventLike, type MatrixRoomLike } from '../matrix-gateway.js';
+import { MatrixGateway, type MatrixClientLike, type MatrixEventLike, type MatrixRoomLike, type RawMatrixEvent } from '../matrix-gateway.js';
 import type { OutboxRow } from '../matrix-room-relay.js';
 
 const BOT = '@zoe:syntro.fi';
@@ -69,6 +69,8 @@ function makeClient(room: MatrixRoomLike, overrides: Partial<MatrixClientLike> =
     sendTyping: vi.fn(async () => ({})),
     joinRoom: vi.fn(async () => ({})),
     leave: vi.fn(async () => ({})),
+    fetchRoomEvent: vi.fn(async (): Promise<RawMatrixEvent> => ({})),
+    fetchRelations: vi.fn(async (): Promise<{ chunk: RawMatrixEvent[] }> => ({ chunk: [] })),
     ...overrides,
   } satisfies MatrixClientLike;
 }
@@ -298,5 +300,100 @@ describe('which rooms the bot stays in', () => {
     await gateway._handleTimelineEventForTest(message('no mention here'), room);
 
     expect(gateway.getMappingByMxid(ADA)?.roomId).toBeNull();
+  });
+});
+
+describe('what counts as a mention', () => {
+  const pill = { 'm.mentions': { user_ids: [BOT] } };
+
+  it.each([
+    ['a pill anywhere in the text', 'can Zoe look at this?', pill],
+    ['"@zoe" at the start', '@zoe hi', {}],
+    ['"@Zoe:" at the start', '@Zoe: hi', {}],
+    ['the full user ID at the start', `${BOT} hi`, {}],
+    ['"@zoe" after the quote of a reply', '> <@bo:syntro.fi> the plan\n\n@zoe thoughts?', { 'm.relates_to': { 'm.in_reply_to': { event_id: '$plan' } } }],
+  ])('sends %s', async (_name, body, extra) => {
+    const room = makeRoom();
+    const gateway = await startGateway(makeClient(room));
+    await gateway._handleTimelineEventForTest(message(body, extra), room);
+    expect(app.mentions).toHaveLength(1);
+  });
+
+  it.each([
+    ['a message with no mention', 'what does zoe think?', {}],
+    ['"@zoe" in the middle of the text', 'ask @zoe about it', {}],
+    ['another name that starts with "@zoe"', '@zoey hi', {}],
+    ['a person called Zoe on another server', '@zoe:matrix.org hi', {}],
+    ['a mention of someone else', 'hi Bo', { 'm.mentions': { user_ids: [BO] } }],
+    ['an edit', '* @zoe hi', { ...pill, 'm.relates_to': { rel_type: 'm.replace', event_id: '$old' } }],
+    ['a notice from another bot', '@zoe hi', { msgtype: 'm.notice' }],
+    ['a file', '@zoe.png', { ...pill, msgtype: 'm.image' }],
+  ])('does not send %s', async (_name, body, extra) => {
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    await gateway._handleTimelineEventForTest(message(body, extra), room);
+    expect(app.mentions).toEqual([]);
+    expect(client.sendEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('threads', () => {
+  const inThread = { 'm.relates_to': { rel_type: 'm.thread', event_id: '$root' } };
+  const raw = (id: string, sender: string, content: Record<string, unknown>, ts = 1): RawMatrixEvent => ({
+    event_id: id,
+    sender,
+    type: 'm.room.message',
+    origin_server_ts: ts,
+    content,
+  });
+  const text = (body: string) => ({ msgtype: 'm.text', body });
+
+  it('sends the thread with a mention, oldest first, up to the mention', async () => {
+    const room = makeRoom();
+    const client = makeClient(room, {
+      fetchRoomEvent: vi.fn(async () => raw('$root', BO, text('Ship on Friday?'), 1)),
+      fetchRelations: vi.fn(async () => ({
+        chunk: [
+          raw('$later', BO, text('after the mention'), 5),
+          raw('$mention', ADA, text('@zoe is it safe?'), 4),
+          raw('$deleted', BO, {}, 3),
+          raw('$reply', ADA, text('The tests are red'), 2),
+        ],
+      })),
+    });
+    const gateway = await startGateway(client);
+
+    await gateway._handleTimelineEventForTest(message('@zoe is it safe?', inThread), room);
+
+    expect(client.fetchRelations).toHaveBeenCalledWith(TEAM, '$root', 'm.thread', null, { dir: 'b', limit: 100 });
+    expect(app.mentions[0]).toMatchObject({
+      eventId: '$mention',
+      threadRootEventId: '$root',
+      threadMessages: [
+        { eventId: '$root', senderMxid: BO, senderName: BO, body: 'Ship on Friday?', sentAt: 1 },
+        { eventId: '$reply', senderMxid: ADA, senderName: 'Ada', body: 'The tests are red', sentAt: 2 },
+      ],
+    });
+  });
+
+  it('uses the mention as the root, and reads nothing from the room, outside a thread', async () => {
+    const room = makeRoom();
+    const client = makeClient(room);
+    const gateway = await startGateway(client);
+    await gateway._handleTimelineEventForTest(message('@zoe hi'), room);
+
+    expect(app.mentions[0]).toMatchObject({ threadRootEventId: '$mention', threadMessages: [] });
+    expect(client.fetchRoomEvent).not.toHaveBeenCalled();
+    expect(client.fetchRelations).not.toHaveBeenCalled();
+  });
+
+  it('still asks when the thread cannot be read', async () => {
+    const room = makeRoom();
+    const client = makeClient(room, { fetchRelations: vi.fn(async () => Promise.reject(new Error('502'))) });
+    const gateway = await startGateway(client);
+    await gateway._handleTimelineEventForTest(message('@zoe is it safe?', inThread), room);
+
+    expect(app.mentions[0]).toMatchObject({ threadRootEventId: '$root', threadMessages: [] });
   });
 });

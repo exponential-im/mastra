@@ -3,6 +3,7 @@ import { markdownToMatrixHtml } from '../utils/matrix-format.js';
 import { captureException } from '../utils/sentry.js';
 import { appRequest } from './matrix-app.js';
 import type { MatrixClientLike, MatrixEventLike, MatrixRoomLike } from './matrix-gateway.js';
+import { mentionsBot, messageText, threadRootOf } from './matrix-mention.js';
 
 /**
  * Matrix room relay, the gateway side (app ADR-0094).
@@ -22,6 +23,7 @@ const LINKED_ROOMS_MAX_AGE_MS = 15_000; // how long a room acts on a link that w
 const MENTION_TIMEOUT_MS = 30_000; // a first mention may create the sender's Assistant
 const MAX_BODY_CHARS = 20_000; // the app's limit for one message
 const MAX_NAME_CHARS = 200;
+const THREAD_MESSAGES = 100; // the app keeps the newest 8,000 characters, and takes 200 messages at most
 
 /** Where in a room the relay posts: always the thread of one mention. */
 export interface RelayPlace {
@@ -36,6 +38,15 @@ export interface OutboxRow extends RelayPlace {
   runId: string;
   kind: string;
   body: string | null;
+}
+
+/** One message of the thread a mention is in, as the app takes it. */
+interface ThreadMessage {
+  eventId: string;
+  senderMxid: string;
+  senderName: string | null;
+  body: string;
+  sentAt: number | null;
 }
 
 /** What the app answers to a mention (`RoomMentionResult` in the app). */
@@ -95,10 +106,17 @@ export class MatrixRoomRelay {
     const content = event.getContent();
     const eventId = event.getId();
     const sender = event.getSender();
-    if (!eventId || !sender || content.msgtype !== 'm.text' || typeof content.body !== 'string') return;
-    if (!/^@zoe\b/i.test(content.body)) return;
+    const botUserId = this.getClient()?.getUserId();
+    const text = messageText(content);
+    if (!eventId || !sender || !botUserId || !text) return;
+    if (!mentionsBot(content, text, botUserId)) return;
 
-    const place: RelayPlace = { roomId: room.roomId, threadRootEventId: eventId, mentionEventId: eventId };
+    const rootEventId = threadRootOf(content);
+    const place: RelayPlace = {
+      roomId: room.roomId,
+      threadRootEventId: rootEventId ?? eventId,
+      mentionEventId: eventId,
+    };
     const result = await appRequest<MentionResult>('/api/matrix-gateway/room-mentions', {
       timeoutMs: MENTION_TIMEOUT_MS,
       body: {
@@ -107,13 +125,42 @@ export class MatrixRoomRelay {
         threadRootEventId: place.threadRootEventId,
         senderMxid: sender,
         senderName: displayName(room, sender),
-        body: content.body.slice(0, MAX_BODY_CHARS),
+        body: text.slice(0, MAX_BODY_CHARS),
         sentAt: event.getTs(),
-        threadMessages: [],
+        threadMessages: rootEventId ? await this.readThread(room, rootEventId, eventId) : [],
       },
     });
     if (result.status === 'not_linked') this.linkedRooms.delete(place.roomId); // turned off since the last read
     logger.info(`📨 Mention ${eventId} in ${place.roomId}: ${result.status}`);
+  }
+
+  /** The thread's messages before the mention, oldest first. Nothing else in the room is read. */
+  private async readThread(room: MatrixRoomLike, rootEventId: string, mentionEventId: string): Promise<ThreadMessage[]> {
+    const client = this.getClient();
+    if (!client) return [];
+    try {
+      const [root, replies] = await Promise.all([
+        client.fetchRoomEvent(room.roomId, rootEventId),
+        client.fetchRelations(room.roomId, rootEventId, 'm.thread', null, { dir: 'b', limit: THREAD_MESSAGES }),
+      ]);
+      const mentionAt = replies.chunk.findIndex((reply) => reply.event_id === mentionEventId);
+      return [...replies.chunk.slice(mentionAt + 1), root].reverse().flatMap((event) => {
+        const body = messageText(event.content ?? {});
+        if (!body || !event.event_id || !event.sender) return [];
+        return {
+          eventId: event.event_id,
+          senderMxid: event.sender,
+          senderName: displayName(room, event.sender),
+          body: body.slice(0, MAX_BODY_CHARS),
+          sentAt: event.origin_server_ts ?? null,
+        };
+      });
+    } catch (error) {
+      // The question still goes out: an answer without the context beats none.
+      logger.error(`❌ Could not read thread ${rootEventId} in ${room.roomId}:`, error);
+      captureException(error, { operation: 'matrixRoomRelay.readThread' });
+      return [];
+    }
   }
 
   // ─── Room outbox ────────────────────────────────────────────────────────
