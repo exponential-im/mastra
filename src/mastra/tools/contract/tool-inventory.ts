@@ -192,6 +192,7 @@ import {
   askOwnerTool,
   finishRunTool,
   recordDriverPlanTool,
+  startDriverWorkTool,
   runUpdateActionTool,
 } from '../run-tools.js';
 
@@ -1039,6 +1040,14 @@ export const TOOL_INVENTORY: InventoryEntry[] = [
         },
       },
       { name: 'a plan without questions', input: { projects: [{ projectId: 'project_1', nextMove: 'Review the PR.', waitingOn: 'DRI', wakeUpDate: '2026-12-21' }] } },
+    ],
+  },
+  {
+    tool: startDriverWorkTool,
+    writes: true,
+    cases: [
+      { name: 'an existing action', input: { projectId: 'project_1', actionId: 'action_1' } },
+      { name: 'a new action', input: { projectId: 'project_1', title: 'Draft the venue email', description: 'Ask for two dates in March.' } },
     ],
   },
   {

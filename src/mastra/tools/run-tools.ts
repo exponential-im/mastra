@@ -256,6 +256,54 @@ export const recordDriverPlanTool = createTool({
   },
 });
 
+/**
+ * `actionId` OR `title` is required. The app refuses a call with neither, and
+ * the contract file cannot show that rule. The schema must stay a plain
+ * z.object (withStepIntent extends it), so the rule is in the field
+ * descriptions and checked in `execute` before any request.
+ */
+export const startDriverWorkInputSchema = z
+  .object({
+    projectId: z.string().min(1).describe("A driven project's id from the check brief."),
+    actionId: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("An existing open Action of the project to work on. Give this OR title — one is required."),
+    title: z
+      .string()
+      .min(1)
+      .max(300)
+      .optional()
+      .describe("The title of a new Action to create and work on. Give this OR actionId — one is required."),
+    description: z.string().max(10000).optional().describe("The brief for the work run."),
+  });
+
+export const startDriverWorkTool = createTool({
+  id: "start-driver-work",
+  description:
+    "Project check only: start one piece of work in a driven project. It is assigned to you (the DRI stays assigned) and runs on its own. Requires projectId and EITHER actionId (an existing Action) OR title (a new Action); a call with neither is refused. Limits: one piece of work per project per day, and none while 2 earlier pieces are not reviewed — a refusal is not an error to retry; note it in the plan.",
+  inputSchema: startDriverWorkInputSchema,
+  outputSchema: z.object({
+    actionId: z.string(),
+    created: z.boolean(),
+    run: z.object({ id: z.string(), agentId: z.string(), executor: z.string() }),
+  }),
+  async execute(inputData, { requestContext }) {
+    if (!inputData.actionId && !inputData.title) {
+      throw new Error(
+        "start-driver-work needs actionId (an existing Action) or title (a new Action). Give one of the two.",
+      );
+    }
+    const auth = runAuth(requestContext);
+    console.log(
+      `🛠️ [startDriverWork] project=${inputData.projectId} ${inputData.actionId ? `action=${inputData.actionId}` : "new action"}`,
+    );
+    const { data } = await authenticatedTrpcCall("mastra.startDriverWork", inputData, auth);
+    return data;
+  },
+});
+
 /** The run tools, keyed as they appear on `assistantRunTools`. */
 export const runTools = {
   getRunContextTool,
@@ -265,4 +313,5 @@ export const runTools = {
   askOwnerTool,
   finishRunTool,
   recordDriverPlanTool,
+  startDriverWorkTool,
 };
