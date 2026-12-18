@@ -3354,6 +3354,96 @@
         ]
       }
     },
+    "mastra.recordDriverPlan": {
+      "type": "mutation",
+      "inputOptional": false,
+      "input": {
+        "type": "object",
+        "properties": {
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "projectId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "nextMove": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2000
+                },
+                "waitingOn": {
+                  "type": "string",
+                  "enum": [
+                    "DRI",
+                    "MEMBER",
+                    "OUTSIDE",
+                    "ASSISTANT"
+                  ]
+                },
+                "waitingOnUserId": {
+                  "type": "string"
+                },
+                "waitingOnText": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "wakeUpDate": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                }
+              },
+              "required": [
+                "projectId",
+                "nextMove",
+                "waitingOn",
+                "wakeUpDate"
+              ]
+            },
+            "maxItems": 20
+          },
+          "questions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "projectId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1000
+                },
+                "recommendation": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1000
+                },
+                "rank": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "projectId",
+                "text",
+                "recommendation",
+                "rank"
+              ]
+            },
+            "maxItems": 20,
+            "default": []
+          }
+        },
+        "required": [
+          "projects"
+        ]
+      }
+    },
     "mastra.removeTicketDependency": {
       "type": "mutation",
       "inputOptional": false,
@@ -3579,6 +3669,35 @@
         "required": [
           "goalId",
           "parentGoalId"
+        ]
+      }
+    },
+    "mastra.startDriverWork": {
+      "type": "mutation",
+      "inputOptional": false,
+      "input": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "actionId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 10000
+          }
+        },
+        "required": [
+          "projectId"
         ]
       }
     },
@@ -4256,6 +4375,28 @@
               }
             }
           }
+        ]
+      }
+    },
+    "projectDriver.answerQuestion": {
+      "type": "mutation",
+      "inputOptional": false,
+      "input": {
+        "type": "object",
+        "properties": {
+          "number": {
+            "type": "integer",
+            "exclusiveMinimum": 0
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          }
+        },
+        "required": [
+          "number",
+          "answer"
         ]
       }
     },

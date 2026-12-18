@@ -21,6 +21,7 @@ import {
   getMethodTool,
   getContextTool,
 } from '../agent-guidance-tools.js';
+import { answerDriverQuestionTool } from '../driver-tools.js';
 import {
   logDecisionTool,
   updateDecisionTool,
@@ -191,6 +192,8 @@ import {
   reassignActionTool,
   askOwnerTool,
   finishRunTool,
+  recordDriverPlanTool,
+  startDriverWorkTool,
   runUpdateActionTool,
 } from '../run-tools.js';
 
@@ -299,6 +302,16 @@ export const TOOL_INVENTORY: InventoryEntry[] = [
   // ── agent-guidance-tools.ts ──
   { tool: getMethodTool, writes: false, cases: [{ input: {} }] },
   { tool: getContextTool, writes: false, cases: [{ input: { workspaceId: 'ws_contract', projectId: 'project_1' } }] },
+
+  // ── driver-tools.ts ──
+  {
+    tool: answerDriverQuestionTool,
+    writes: true,
+    cases: [
+      { name: 'a yes', input: { number: 14, answer: 'yes' } },
+      { name: 'a park', input: { number: 7, answer: 'park' } },
+    ],
+  },
 
   // ── decision-tools.ts ──
   {
@@ -1023,6 +1036,31 @@ export const TOOL_INVENTORY: InventoryEntry[] = [
   { tool: reassignActionTool, writes: true, cases: [{ input: { userId: 'user_2' } }] },
   { tool: askOwnerTool, writes: true, cases: [{ input: { question: 'Which tier is the default?' } }] },
   { tool: finishRunTool, writes: true, cases: [{ input: { summary: 'Drafted the pricing page.', readyToClose: true } }] },
+  {
+    tool: recordDriverPlanTool,
+    writes: true,
+    cases: [
+      {
+        name: 'a plan with a question',
+        input: {
+          projects: [
+            { projectId: 'project_1', nextMove: 'Send the pricing draft to Ana.', waitingOn: 'MEMBER', waitingOnUserId: 'user_2', wakeUpDate: '2026-12-21' },
+            { projectId: 'project_2', nextMove: 'Wait for the venue reply.', waitingOn: 'OUTSIDE', waitingOnText: 'The venue', wakeUpDate: '2026-12-28' },
+          ],
+          questions: [{ projectId: 'project_1', text: 'Ship the draft before the review?', recommendation: 'Yes, ship it Monday.', rank: 1 }],
+        },
+      },
+      { name: 'a plan without questions', input: { projects: [{ projectId: 'project_1', nextMove: 'Review the PR.', waitingOn: 'DRI', wakeUpDate: '2026-12-21' }] } },
+    ],
+  },
+  {
+    tool: startDriverWorkTool,
+    writes: true,
+    cases: [
+      { name: 'an existing action', input: { projectId: 'project_1', actionId: 'action_1' } },
+      { name: 'a new action', input: { projectId: 'project_1', title: 'Draft the venue email', description: 'Ask for two dates in March.' } },
+    ],
+  },
   {
     tool: runUpdateActionTool,
     writes: true,

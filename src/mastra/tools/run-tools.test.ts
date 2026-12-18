@@ -67,7 +67,7 @@ describe('run tools — endpoint contract (Agent PRD D5)', () => {
 
   it('exposes exactly the D5 tool ids', () => {
     expect(Object.values(runTools).map((t) => t.id).sort()).toEqual(
-      ['ask-owner', 'comment-on-action', 'finish-run', 'get-run-context', 'reassign-action', 'report-progress'].sort(),
+      ['ask-owner', 'comment-on-action', 'finish-run', 'get-run-context', 'reassign-action', 'record-driver-plan', 'report-progress', 'start-driver-work'].sort(),
     );
   });
 
@@ -252,5 +252,25 @@ describe('askOwnerTool — stop semantics', () => {
   it('is described to the model as the last call, with no finish-run after it', () => {
     expect(askOwnerTool.description).toMatch(/LAST call/);
     expect(askOwnerTool.description).toMatch(/do not call finish-run/i);
+  });
+
+  it('start-driver-work refuses a call with neither actionId nor title before any request', async () => {
+    const { startDriverWorkTool } = await import('./run-tools.js');
+    const ctx = { requestContext: { get: (k: string) => (k === 'authToken' ? 'jwt' : undefined) } };
+    await expect(
+      startDriverWorkTool.execute!({ projectId: 'p1' } as never, ctx as never),
+    ).rejects.toThrow(/actionId .* or title/);
+    expect(authenticatedTrpcCall).not.toHaveBeenCalled();
+  });
+
+  it('start-driver-work returns the app reply { actionId, created, runId } and it passes the output schema', async () => {
+    const { startDriverWorkTool } = await import('./run-tools.js');
+    const reply = { actionId: 'action_9', created: true, runId: 'run_9' };
+    authenticatedTrpcCall.mockResolvedValue({ data: reply });
+    const ctx = { requestContext: { get: (k: string) => (k === 'authToken' ? 'jwt' : undefined) } };
+    const out = await startDriverWorkTool.execute!({ projectId: 'p1', title: 'Draft it' } as never, ctx as never);
+    expect(out).toEqual(reply);
+    expect((startDriverWorkTool.outputSchema as unknown as z.ZodTypeAny).safeParse(out).success).toBe(true);
+    expect(authenticatedTrpcCall).toHaveBeenCalledWith('mastra.startDriverWork', { projectId: 'p1', title: 'Draft it' }, expect.anything());
   });
 });

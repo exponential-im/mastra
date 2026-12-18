@@ -2680,6 +2680,7 @@ export { sendSlackMessageTool, updateSlackMessageTool, getSlackUserInfoTool, lis
 // Feature ideation tools (meeting → draft product features, human-reviewed)
 export { ideateFeaturesTool } from "./feature-ideation-tools.js";
 export { logDecisionTool, updateDecisionTool, listDecisionsTool } from "./decision-tools.js";
+export { answerDriverQuestionTool } from "./driver-tools.js";
 
 // Agent guidance tools (method-aware agents): the method and scoped context, served by the app's agentGuidance router
 export { getMethodTool, getContextTool } from "./agent-guidance-tools.js";

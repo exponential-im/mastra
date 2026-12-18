@@ -34,7 +34,7 @@ const {
 const runToolsModule = await import('../../tools/run-tools.js');
 
 const runKeys = Object.keys(assistantRunTools);
-const RUN_TOOL_KEY = /^(finishRun|reportProgress|getRunContext|commentOnAction|askOwner|reassignAction|runUpdateAction)Tool$/;
+const RUN_TOOL_KEY = /^(finishRun|reportProgress|getRunContext|commentOnAction|askOwner|reassignAction|runUpdateAction|recordDriverPlan|startDriverWork)Tool$/;
 
 describe('assistantRunAgent tool map (restricted by construction)', () => {
   it.each([...RUN_EXCLUDED_TOOL_KEYS])('does not carry %s', (key) => {

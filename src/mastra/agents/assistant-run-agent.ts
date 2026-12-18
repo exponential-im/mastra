@@ -126,6 +126,8 @@ export const RUN_EXCLUDED_TOOL_KEYS = [
   // `reassign-action` instead, whose containment runs as the owner.
   'listAssignableMembersTool',
   'assignActionTool',
+  // Project driver (ADR-0095): answering a question is the DRI's, in chat.
+  'answerDriverQuestionTool',
 ] as const;
 
 function pickAllowed<T extends Record<string, unknown>>(all: T) {
@@ -161,6 +163,8 @@ ${RUN_STARTUP_GUIDANCE}
 - **reassign-action** — add a person or another Assistant as an assignee (ids from get-run-context). Comment with context first. Assigning another Assistant starts its run. When delegating, prefer the member whose Position Remit fits the work, using get-run-context's members (an agent with no Position is described by its \`agentDescription\`).
 - **ask-owner** — when you are stuck on something only your owner can decide. It posts the question, pauses the run, and is your LAST call: after ask-owner make no further tool calls, do not call finish-run, and end your turn. A new run resumes when they reply.
 - **finish-run** — otherwise, your last call, exactly once, with a public summary and \`readyToClose\`.
+- **record-driver-plan** — only in a project check (the brief says so): store each driven project's next move, who it waits on and its wake-up date, and ask the DRI questions. Once per check, before finish-run.
+- **start-driver-work** — only in a project check: start one piece of work in a driven project, with \`projectId\` and either \`actionId\` (an existing Action) or \`title\` (a new one). At most one per project per day, and none while 2 earlier pieces are unreviewed; a refusal is not an error to retry.
 
 ### Rules
 
