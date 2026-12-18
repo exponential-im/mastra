@@ -262,4 +262,15 @@ describe('askOwnerTool — stop semantics', () => {
     ).rejects.toThrow(/actionId .* or title/);
     expect(authenticatedTrpcCall).not.toHaveBeenCalled();
   });
+
+  it('start-driver-work returns the app reply { actionId, created, runId } and it passes the output schema', async () => {
+    const { startDriverWorkTool } = await import('./run-tools.js');
+    const reply = { actionId: 'action_9', created: true, runId: 'run_9' };
+    authenticatedTrpcCall.mockResolvedValue({ data: reply });
+    const ctx = { requestContext: { get: (k: string) => (k === 'authToken' ? 'jwt' : undefined) } };
+    const out = await startDriverWorkTool.execute!({ projectId: 'p1', title: 'Draft it' } as never, ctx as never);
+    expect(out).toEqual(reply);
+    expect((startDriverWorkTool.outputSchema as unknown as z.ZodTypeAny).safeParse(out).success).toBe(true);
+    expect(authenticatedTrpcCall).toHaveBeenCalledWith('mastra.startDriverWork', { projectId: 'p1', title: 'Draft it' }, expect.anything());
+  });
 });

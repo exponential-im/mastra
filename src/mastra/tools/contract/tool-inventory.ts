@@ -303,7 +303,6 @@ export const TOOL_INVENTORY: InventoryEntry[] = [
   { tool: getMethodTool, writes: false, cases: [{ input: {} }] },
   { tool: getContextTool, writes: false, cases: [{ input: { workspaceId: 'ws_contract', projectId: 'project_1' } }] },
 
-  // ── decision-tools.ts ──
   // ── driver-tools.ts ──
   {
     tool: answerDriverQuestionTool,
@@ -314,6 +313,7 @@ export const TOOL_INVENTORY: InventoryEntry[] = [
     ],
   },
 
+  // ── decision-tools.ts ──
   {
     tool: logDecisionTool,
     writes: true,

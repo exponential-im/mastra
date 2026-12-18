@@ -287,7 +287,7 @@ export const startDriverWorkTool = createTool({
   outputSchema: z.object({
     actionId: z.string(),
     created: z.boolean(),
-    run: z.object({ id: z.string(), agentId: z.string(), executor: z.string() }),
+    runId: z.string(),
   }),
   async execute(inputData, { requestContext }) {
     if (!inputData.actionId && !inputData.title) {
