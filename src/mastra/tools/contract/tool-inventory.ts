@@ -191,6 +191,7 @@ import {
   reassignActionTool,
   askOwnerTool,
   finishRunTool,
+  recordDriverPlanTool,
   runUpdateActionTool,
 } from '../run-tools.js';
 
@@ -1023,6 +1024,23 @@ export const TOOL_INVENTORY: InventoryEntry[] = [
   { tool: reassignActionTool, writes: true, cases: [{ input: { userId: 'user_2' } }] },
   { tool: askOwnerTool, writes: true, cases: [{ input: { question: 'Which tier is the default?' } }] },
   { tool: finishRunTool, writes: true, cases: [{ input: { summary: 'Drafted the pricing page.', readyToClose: true } }] },
+  {
+    tool: recordDriverPlanTool,
+    writes: true,
+    cases: [
+      {
+        name: 'a plan with a question',
+        input: {
+          projects: [
+            { projectId: 'project_1', nextMove: 'Send the pricing draft to Ana.', waitingOn: 'MEMBER', waitingOnUserId: 'user_2', wakeUpDate: '2026-12-21' },
+            { projectId: 'project_2', nextMove: 'Wait for the venue reply.', waitingOn: 'OUTSIDE', waitingOnText: 'The venue', wakeUpDate: '2026-12-28' },
+          ],
+          questions: [{ projectId: 'project_1', text: 'Ship the draft before the review?', recommendation: 'Yes, ship it Monday.', rank: 1 }],
+        },
+      },
+      { name: 'a plan without questions', input: { projects: [{ projectId: 'project_1', nextMove: 'Review the PR.', waitingOn: 'DRI', wakeUpDate: '2026-12-21' }] } },
+    ],
+  },
   {
     tool: runUpdateActionTool,
     writes: true,

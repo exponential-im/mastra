@@ -1,7 +1,7 @@
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { authenticatedTrpcCall, authenticatedTrpcQuery } from "../utils/authenticated-fetch.js";
-import { looseBoolean } from "./zod-loose.js";
+import { looseBoolean, looseEnum, looseNumber } from "./zod-loose.js";
 import { positionSummarySchema } from "./position-schema.js";
 import { updateActionTool, updateActionInputSchema, updateActionOutputSchema } from "./project-tools.js";
 
@@ -199,6 +199,63 @@ export const runUpdateActionTool = createTool({
   },
 });
 
+// ==================== Project driver run tools ====================
+// Exponential ADR-0095 ("Project driver"). Both work only in a project check
+// (a run on the DRI's "Drive my projects" desk Action); the app refuses them
+// in any other run. The brief of that run lists the driven projects and the
+// rules, so the ids come from it.
+
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
+
+export const recordDriverPlanInputSchema = z.object({
+  projects: z
+    .array(
+      z.object({
+        projectId: z.string().min(1).describe("A driven project's id from the check brief."),
+        nextMove: z.string().min(1).max(2000).describe("The one next move that keeps the project going."),
+        waitingOn: looseEnum(["DRI", "MEMBER", "OUTSIDE", "ASSISTANT"] as const)
+          .describe("Who the project waits on now. MEMBER needs waitingOnUserId; OUTSIDE needs waitingOnText."),
+        waitingOnUserId: z.string().optional().describe("The member's user id, when waitingOn is MEMBER."),
+        waitingOnText: z.string().max(200).optional().describe("Who outside the team, when waitingOn is OUTSIDE."),
+        wakeUpDate: isoDate.describe("YYYY-MM-DD, from tomorrow to 30 days ahead (the DRI's local date)."),
+      }),
+    )
+    .max(20)
+    .describe("One entry per driven project. A project appears at most once."),
+  questions: z
+    .array(
+      z.object({
+        projectId: z.string().min(1),
+        text: z.string().min(1).max(1000).describe("The question for the DRI, answerable without opening anything."),
+        recommendation: z.string().min(1).max(1000).describe("What you recommend, so the DRI can answer 'yes'."),
+        rank: looseNumber(z.number().int().min(1)).describe("1 = most important. The server keeps at most 3 a day per person, highest rank first."),
+      }),
+    )
+    .max(20)
+    .default([])
+    .describe("Questions only the DRI can answer. Omit when there are none."),
+});
+
+export const recordDriverPlanTool = createTool({
+  id: "record-driver-plan",
+  description:
+    "Project check only: record the plan for the driven projects — for each, the next move, who it waits on and the wake-up date — and ask the DRI questions. Call it once per check, before finish-run. At most 3 questions a day reach one person; the server drops the lowest-ranked ones. Returns the question numbers the DRI sees (e.g. Q14).",
+  inputSchema: recordDriverPlanInputSchema,
+  outputSchema: z.object({
+    projectsStored: z.number(),
+    questionNumbers: z.array(z.number()),
+    questionsDropped: z.number(),
+  }),
+  async execute(inputData, { requestContext }) {
+    const auth = runAuth(requestContext);
+    console.log(
+      `🧭 [recordDriverPlan] projects=${inputData.projects.length} questions=${inputData.questions?.length ?? 0}`,
+    );
+    const { data } = await authenticatedTrpcCall("mastra.recordDriverPlan", inputData, auth);
+    return data;
+  },
+});
+
 /** The run tools, keyed as they appear on `assistantRunTools`. */
 export const runTools = {
   getRunContextTool,
@@ -207,4 +264,5 @@ export const runTools = {
   reassignActionTool,
   askOwnerTool,
   finishRunTool,
+  recordDriverPlanTool,
 };

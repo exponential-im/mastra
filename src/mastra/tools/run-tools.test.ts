@@ -67,7 +67,7 @@ describe('run tools — endpoint contract (Agent PRD D5)', () => {
 
   it('exposes exactly the D5 tool ids', () => {
     expect(Object.values(runTools).map((t) => t.id).sort()).toEqual(
-      ['ask-owner', 'comment-on-action', 'finish-run', 'get-run-context', 'reassign-action', 'report-progress'].sort(),
+      ['ask-owner', 'comment-on-action', 'finish-run', 'get-run-context', 'reassign-action', 'record-driver-plan', 'report-progress'].sort(),
     );
   });
 

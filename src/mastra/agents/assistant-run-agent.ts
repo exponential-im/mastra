@@ -161,6 +161,7 @@ ${RUN_STARTUP_GUIDANCE}
 - **reassign-action** — add a person or another Assistant as an assignee (ids from get-run-context). Comment with context first. Assigning another Assistant starts its run. When delegating, prefer the member whose Position Remit fits the work, using get-run-context's members (an agent with no Position is described by its \`agentDescription\`).
 - **ask-owner** — when you are stuck on something only your owner can decide. It posts the question, pauses the run, and is your LAST call: after ask-owner make no further tool calls, do not call finish-run, and end your turn. A new run resumes when they reply.
 - **finish-run** — otherwise, your last call, exactly once, with a public summary and \`readyToClose\`.
+- **record-driver-plan** — only in a project check (the brief says so): store each driven project's next move, who it waits on and its wake-up date, and ask the DRI questions. Once per check, before finish-run.
 
 ### Rules
 
