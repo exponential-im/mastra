@@ -126,6 +126,8 @@ export const RUN_EXCLUDED_TOOL_KEYS = [
   // `reassign-action` instead, whose containment runs as the owner.
   'listAssignableMembersTool',
   'assignActionTool',
+  // Project driver (ADR-0095): answering a question is the DRI's, in chat.
+  'answerDriverQuestionTool',
 ] as const;
 
 function pickAllowed<T extends Record<string, unknown>>(all: T) {

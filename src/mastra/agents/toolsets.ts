@@ -68,6 +68,7 @@ export const TOOLSETS_CONTEXT_KEY = 'toolsets';
 export const TOOL_GROUPS: Record<string, ToolGroupId> = {
   // core
   getProjectContextTool: 'core',
+  answerDriverQuestionTool: 'core',
   getProjectActionsTool: 'core',
   createProjectActionTool: 'core',
   quickCreateActionTool: 'core',

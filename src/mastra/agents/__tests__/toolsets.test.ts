@@ -76,7 +76,8 @@ describe('tool map coverage', () => {
     // get-context: every agent's startup line asks for them before
     // substantive work, so a generic-profile turn must always reach them.
     // + get-my-time-zone: the date line asks for it before any clock time.
-    expect(core.length).toBeLessThanOrEqual(16);
+    // + answer-driver-question: "Q14 yes" arrives with no toolset selected.
+    expect(core.length).toBeLessThanOrEqual(17);
   });
 
   it('only uses declared toolset ids', () => {

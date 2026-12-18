@@ -100,6 +100,7 @@ import {
   logDecisionTool,
   updateDecisionTool,
   listDecisionsTool,
+  answerDriverQuestionTool,
   // Agent guidance (method-aware agents)
   getMethodTool,
   getContextTool,
@@ -501,6 +502,8 @@ export const assistantTools = {
     logDecisionTool,
     updateDecisionTool,
     listDecisionsTool,
+    // Project driver (ADR-0095 in exponential): apply "Q14 yes"
+    answerDriverQuestionTool,
     // Agent guidance: the method once per thread, the context when the scope
     // changes (startup line in the prompt)
     getMethodTool,

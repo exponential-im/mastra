@@ -21,6 +21,7 @@ import {
   getMethodTool,
   getContextTool,
 } from '../agent-guidance-tools.js';
+import { answerDriverQuestionTool } from '../driver-tools.js';
 import {
   logDecisionTool,
   updateDecisionTool,
@@ -303,6 +304,16 @@ export const TOOL_INVENTORY: InventoryEntry[] = [
   { tool: getContextTool, writes: false, cases: [{ input: { workspaceId: 'ws_contract', projectId: 'project_1' } }] },
 
   // ── decision-tools.ts ──
+  // ── driver-tools.ts ──
+  {
+    tool: answerDriverQuestionTool,
+    writes: true,
+    cases: [
+      { name: 'a yes', input: { number: 14, answer: 'yes' } },
+      { name: 'a park', input: { number: 7, answer: 'park' } },
+    ],
+  },
+
   {
     tool: logDecisionTool,
     writes: true,
